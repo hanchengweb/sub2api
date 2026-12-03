@@ -54,12 +54,66 @@ func SlotRef(accountID int64, speakerID string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// MaskSpeaker keeps only the last four characters of a speaker for display.
-func MaskSpeaker(speakerID string) string {
+// maskTail is how many trailing characters of a speaker a label shows.
+const maskTail = 4
+
+// maskPrefix is what a label shows of a speaker: the last four characters, or
+// nothing for an id too short to give any away.
+func maskPrefix(speakerID string) string {
 	if len(speakerID) < 8 {
 		return "S_****"
 	}
-	return "S_****" + speakerID[len(speakerID)-4:]
+	return "S_****" + speakerID[len(speakerID)-maskTail:]
+}
+
+// MaskSpeakers labels speakers for display, one label per distinct speaker.
+// A label is the last four characters plus the first hex digits of the
+// speaker's SHA-256, such as "S_****zpf2·3f9a", so speakers that share their last
+// four characters can still be told apart. The hash is four digits long and grows
+// by two for any speaker whose label would otherwise equal another's in the same
+// batch, so labels within one call never repeat. A speaker passed twice gets the
+// same label both times.
+func MaskSpeakers(speakerIDs []string) map[string]string {
+	byPrefix := map[string][]string{}
+	seen := map[string]bool{}
+	for _, id := range speakerIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		prefix := maskPrefix(id)
+		byPrefix[prefix] = append(byPrefix[prefix], id)
+	}
+	labels := make(map[string]string, len(seen))
+	for prefix, group := range byPrefix {
+		sums := make(map[string]string, len(group))
+		for _, id := range group {
+			sum := sha256.Sum256([]byte(id))
+			sums[id] = hex.EncodeToString(sum[:])
+		}
+		for _, id := range group {
+			width := 4
+			for ; width < len(sums[id]); width += 2 {
+				unique := true
+				for _, other := range group {
+					if other != id && sums[other][:width] == sums[id][:width] {
+						unique = false
+						break
+					}
+				}
+				if unique {
+					break
+				}
+			}
+			labels[id] = prefix + "·" + sums[id][:width]
+		}
+	}
+	return labels
+}
+
+// MaskSpeaker labels one speaker; see MaskSpeakers.
+func MaskSpeaker(speakerID string) string {
+	return MaskSpeakers([]string{speakerID})[speakerID]
 }
 
 // SlotOrganization names the organization a slot is reserved for.
@@ -245,23 +299,38 @@ type InventoryManager interface {
 type ImportEntry struct {
 	Index     int
 	SpeakerID string
+	// Label is the display label, distinct from every other speaker's in the request.
+	Label string
 }
 
 // ParseImport sorts submitted entries into valid, new speakers and everything
 // else, which is reported by position and never echoed.
 func ParseImport(entries []string) (valid []ImportEntry, lines []ImportLine) {
 	seen := map[string]bool{}
+	var speakers []string
+	// duplicateOf maps a duplicate line's position in lines to its speaker.
+	duplicateOf := map[int]string{}
 	for i, raw := range entries {
 		speaker := strings.TrimSpace(raw)
 		switch {
 		case !prepaidSpeakerID.MatchString(speaker):
 			lines = append(lines, ImportLine{Index: i + 1, Status: ImportInvalid})
 		case seen[speaker]:
-			lines = append(lines, ImportLine{Index: i + 1, Label: MaskSpeaker(speaker), Status: ImportDuplicate})
+			duplicateOf[len(lines)] = speaker
+			lines = append(lines, ImportLine{Index: i + 1, Status: ImportDuplicate})
 		default:
 			seen[speaker] = true
+			speakers = append(speakers, speaker)
 			valid = append(valid, ImportEntry{Index: i + 1, SpeakerID: speaker})
 		}
+	}
+	// Labels are made over the whole request so that no two speakers share one.
+	labels := MaskSpeakers(speakers)
+	for i := range valid {
+		valid[i].Label = labels[valid[i].SpeakerID]
+	}
+	for pos, speaker := range duplicateOf {
+		lines[pos].Label = labels[speaker]
 	}
 	return valid, lines
 }
