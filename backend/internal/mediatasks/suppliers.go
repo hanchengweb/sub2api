@@ -219,7 +219,32 @@ func (s *OfficialSupplier) speech(ctx context.Context, p Provider, o Owner, requ
 	if res.StatusCode != 200 {
 		return uncertain("media_submit_indeterminate")
 	}
-	return ParseSpeechSSE(res.Body)
+	out := ParseSpeechSSE(res.Body)
+	if out.ProviderError != nil {
+		out.ProviderError.Message = withholdEchoedInput(out.ProviderError.Message, r.Input)
+	}
+	return out
+}
+
+const (
+	echoWindow     = 8 // runes of request text that make a message an echo of it
+	echoWholeInput = 4 // a request at least this long is an echo when contained whole
+	echoWithheld   = "[withheld: contains request text]"
+)
+
+// withholdEchoedInput drops a supplier message that repeats the request text, so
+// the synthesized text never reaches storage or logs through an error message.
+func withholdEchoedInput(message, input string) string {
+	text := []rune(input)
+	if len(text) >= echoWholeInput && strings.Contains(message, input) {
+		return echoWithheld
+	}
+	for i := 0; i+echoWindow <= len(text); i++ {
+		if strings.Contains(message, string(text[i:i+echoWindow])) {
+			return echoWithheld
+		}
+	}
+	return message
 }
 func providerMessage(raw json.RawMessage) string {
 	var text string

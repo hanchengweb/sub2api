@@ -259,3 +259,20 @@ func TestPollingAnUnresolvedTaskKeepsItsCodeAndClock(t *testing.T) {
 		t.Fatalf("%+v %v", task, err)
 	}
 }
+
+func TestProviderMessageNeverEchoesRequestText(t *testing.T) {
+	input := "今天天气很好我们一起去公园散步吧"
+	s := &OfficialSupplier{Client: fixtureClient(func(*http.Request) (*http.Response, error) {
+		return response(200, "data: {\"code\":55000001,\"message\":\"bad text: 天气很好我们一起去公园 failed\"}\n"), nil
+	})}
+	out := s.speech(context.Background(), Provider{Kind: Audio, Key: "fixture"}, Owner{UserID: 1}, "request", Request{Model: SpeechModel, Input: input, Speed: 1})
+	if out.Status != "failed" || out.ProviderError == nil || out.ProviderError.Code != "55000001" || strings.Contains(out.ProviderError.Message, "天气") {
+		t.Fatalf("%+v", out)
+	}
+	for message, input := range map[string]string{"speaker unknown": "你好世界", "short 你好 text": "你好", "text 你好世界 bad": "你好世界"} {
+		got := withholdEchoedInput(message, input)
+		if (got == echoWithheld) != strings.Contains(message, "你好世界") {
+			t.Fatalf("%q/%q -> %q", message, input, got)
+		}
+	}
+}
