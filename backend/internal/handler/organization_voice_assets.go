@@ -35,7 +35,15 @@ func (r mediaTaskRoutes) CloneSlots(ctx context.Context, o mediatasks.Owner) ([]
 		if !mediaTaskAccount(a, mediatasks.Audio, mediatasks.CloneModel) || strings.TrimSpace(a.GetCredential("api_key")) == "" {
 			continue
 		}
-		for _, slot := range voiceassets.ConfiguredSlots(a.ID, o.UserID, a.Extra) {
+		offered := voiceassets.ConfiguredSlots(a.ID, o.UserID, a.Extra)
+		if r.imported != nil {
+			imported, e := r.imported.ImportedSlots(ctx, a.ID)
+			if e != nil {
+				return nil, mediatasks.ErrUnavailable
+			}
+			offered = append(offered, imported...)
+		}
+		for _, slot := range offered {
 			slots = append(slots, slot)
 			if len(slots) >= 1000 {
 				return slots, nil

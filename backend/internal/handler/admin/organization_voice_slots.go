@@ -37,6 +37,8 @@ func voiceSlotError(c *gin.Context, err error) {
 		status, code = 409, voiceassets.ErrSlotInventory.Error()
 	case errors.Is(err, voiceassets.ErrSlotIdempotency):
 		status, code = 409, voiceassets.ErrSlotIdempotency.Error()
+	case errors.Is(err, voiceassets.ErrSlotAccount):
+		status, code = 409, voiceassets.ErrSlotAccount.Error()
 	case errors.Is(err, service.ErrUserNotFound), errors.Is(err, mediatasks.ErrNotFound):
 		status, code = 404, "organization_not_found"
 	}

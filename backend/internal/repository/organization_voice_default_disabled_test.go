@@ -380,6 +380,7 @@ func TestVoiceSlotMigration256StartingPolicies(t *testing.T) {
 	snapshot(&before)
 	require.NoError(t, applyMigrationsFS(context.Background(), db, files))
 	applyVoiceMigration(t, db, migration) // the statements themselves are repeatable
+	applyVoiceMigration(t, db, "257_voice_slot_inventory_import.sql")
 	snapshot(&after)
 	require.Equal(t, before, after)
 	require.Equal(t, want, policies())

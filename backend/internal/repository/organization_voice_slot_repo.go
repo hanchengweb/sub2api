@@ -39,6 +39,24 @@ func configuredVoiceSlots(ctx context.Context, tx *sql.Tx, userID int64, candida
 			for _, configured := range voiceassets.ConfiguredSlots(accountID, userID, extra) {
 				allowed[configured] = true
 			}
+			// Imported speakers are inventory by their own row, not by a list.
+			imported, err := tx.QueryContext(ctx, `SELECT speaker_id FROM organization_voice_speaker_slots WHERE account_id=$1 AND imported_at IS NOT NULL`, accountID)
+			if err != nil {
+				return nil, err
+			}
+			for imported.Next() {
+				var speaker string
+				if err = imported.Scan(&speaker); err != nil {
+					_ = imported.Close()
+					return nil, err
+				}
+				allowed[voiceassets.Slot{AccountID: accountID, SpeakerID: speaker}] = true
+			}
+			err = imported.Err()
+			_ = imported.Close()
+			if err != nil {
+				return nil, err
+			}
 		}
 		if allowed[slot] {
 			out = append(out, slot)
@@ -143,6 +161,44 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 	if actorID <= 0 {
 		return nil, voiceassets.ErrSlotRequest
 	}
+	return r.changeSlots(ctx, userID, slots, slotChangeRequest{kind: "set", requestID: change.RequestID, digest: change.Digest(),
+		expectedVersion: change.ExpectedVersion, reason: change.Reason,
+		total: func(*voiceassets.SlotSummary) (int64, error) { return change.Total, nil }}, actorID)
+}
+
+// AssignSlots adds count reservations to what the organization already has.
+func (r *organizationVoiceAssetRepository) AssignSlots(ctx context.Context, userID int64, slots []voiceassets.Slot, change voiceassets.SlotAssign, actorID int64) (*voiceassets.SlotSummary, error) {
+	if err := change.Validate(); err != nil {
+		return nil, err
+	}
+	if change.ExpectedUserID != userID {
+		return nil, voiceassets.ErrSlotIdentity
+	}
+	if actorID <= 0 {
+		return nil, voiceassets.ErrSlotRequest
+	}
+	return r.changeSlots(ctx, userID, slots, slotChangeRequest{kind: "assign", requestID: change.RequestID, digest: change.Digest(),
+		expectedVersion: change.ExpectedVersion, reason: change.Reason,
+		total: func(before *voiceassets.SlotSummary) (int64, error) {
+			if before.Total+change.Count > 1_000_000_000 {
+				return 0, voiceassets.ErrSlotRequest
+			}
+			return before.Total + change.Count, nil
+		}}, actorID)
+}
+
+// slotChangeRequest is one reservation change: how it is recorded and how the new
+// total follows from the organization's state when the change is applied.
+type slotChangeRequest struct {
+	kind            string
+	requestID       string
+	digest          string
+	expectedVersion int64
+	reason          string
+	total           func(before *voiceassets.SlotSummary) (int64, error)
+}
+
+func (r *organizationVoiceAssetRepository) changeSlots(ctx context.Context, userID int64, slots []voiceassets.Slot, change slotChangeRequest, actorID int64) (*voiceassets.SlotSummary, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -159,9 +215,9 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 
 	var digest string
 	var receipt []byte
-	err = tx.QueryRowContext(ctx, `SELECT digest,receipt FROM organization_voice_slot_changes WHERE user_id=$1 AND request_id=$2`, userID, change.RequestID).Scan(&digest, &receipt)
+	err = tx.QueryRowContext(ctx, `SELECT digest,receipt FROM organization_voice_slot_changes WHERE user_id=$1 AND request_id=$2`, userID, change.requestID).Scan(&digest, &receipt)
 	if err == nil {
-		if digest != change.Digest() {
+		if digest != change.digest {
 			return nil, voiceassets.ErrSlotIdempotency
 		}
 		value := new(voiceassets.SlotSummary)
@@ -182,10 +238,14 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 	if err != nil {
 		return nil, err
 	}
-	if change.ExpectedVersion != before.Version {
+	if change.expectedVersion != before.Version {
 		return nil, voiceassets.ErrSlotVersion
 	}
-	if change.Total < before.Used {
+	wanted, err := change.total(before)
+	if err != nil {
+		return nil, err
+	}
+	if wanted < before.Used {
 		return nil, voiceassets.ErrSlotBelowUsed
 	}
 
@@ -245,16 +305,16 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 		return nil, mediatasks.ErrUnavailable
 	}
 	for _, slot := range locked {
-		if int64(len(keep)) < change.Total && slot.Owner == userID && !slot.Claimed && !slot.Dead {
+		if int64(len(keep)) < wanted && slot.Owner == userID && !slot.Claimed && !slot.Dead {
 			keep[slot.Slot] = true
 		}
 	}
 	for _, slot := range locked {
-		if int64(len(keep)) < change.Total && slot.Owner == 0 && !slot.Claimed && slot.Verified && eligible[slot.Slot] {
+		if int64(len(keep)) < wanted && slot.Owner == 0 && !slot.Claimed && slot.Verified && eligible[slot.Slot] {
 			keep[slot.Slot] = true
 		}
 	}
-	if int64(len(keep)) != change.Total {
+	if int64(len(keep)) != wanted {
 		return nil, voiceassets.ErrSlotInventory
 	}
 	for _, slot := range locked {
@@ -270,7 +330,7 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 	}
 	version := before.Version + 1
 	_, err = tx.ExecContext(ctx, `INSERT INTO organization_voice_slot_policies(user_id,managed,total_slots,version) VALUES($1,TRUE,$2,$3)
-        ON CONFLICT(user_id) DO UPDATE SET total_slots=EXCLUDED.total_slots,version=EXCLUDED.version,updated_at=NOW()`, userID, change.Total, version)
+        ON CONFLICT(user_id) DO UPDATE SET total_slots=EXCLUDED.total_slots,version=EXCLUDED.version,updated_at=NOW()`, userID, wanted, version)
 	if err != nil {
 		return nil, err
 	}
@@ -278,12 +338,12 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 	if err != nil {
 		return nil, err
 	}
-	value.RequestID = change.RequestID
+	value.RequestID = change.requestID
 	receipt, err = json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO organization_voice_slot_changes(user_id,request_id,digest,actor_user_id,reason,before_total,after_total,version,receipt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`, userID, change.RequestID, change.Digest(), actorID, change.Reason, before.Total, value.Total, value.Version, receipt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO organization_voice_slot_changes(user_id,request_id,digest,actor_user_id,reason,before_total,after_total,version,receipt,kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)`, userID, change.requestID, change.digest, actorID, change.reason, before.Total, value.Total, value.Version, receipt, change.kind)
 	if err != nil {
 		return nil, err
 	}

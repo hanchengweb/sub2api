@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/mediatasks"
@@ -75,6 +76,10 @@ type Reconciler struct {
 	// Execute records what the supplier reports; otherwise nothing is written.
 	Execute bool
 	Timeout time.Duration
+	// Only, when set, limits the run to the speakers it accepts.
+	Only func(accountID int64, speaker string) bool
+	// Workers is how many supplier queries run at once; zero or one is serial.
+	Workers int
 }
 
 func (r *Reconciler) Run(ctx context.Context) (*ReconcileReport, error) {
@@ -86,34 +91,82 @@ func (r *Reconciler) Run(ctx context.Context) (*ReconcileReport, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	workers := max(r.Workers, 1)
 	report := &ReconcileReport{}
 	for _, account := range accounts {
-		item := ReconcileAccountReport{AccountID: account.Provider.AccountID, Speakers: len(account.Speakers)}
+		item := ReconcileAccountReport{AccountID: account.Provider.AccountID}
+		type target struct {
+			index   int
+			speaker string
+		}
+		var targets []target
 		for i, speaker := range account.Speakers {
-			call, cancel := context.WithTimeout(ctx, timeout)
-			result := r.Supplier.Query(call, account.Provider, uuid.NewString(), speaker)
-			cancel()
-			label := "speaker#" + strconv.Itoa(i+1)
-			// A count is only trusted when the supplier answered with one; transport
-			// doubt and rejections leave the speaker unverified and unchanged.
-			if result.Remaining == nil {
-				item.Unconfirmed++
-				item.Lines = append(item.Lines, label+" unconfirmed")
-				continue
+			if r.Only == nil || r.Only(account.Provider.AccountID, speaker) {
+				targets = append(targets, target{i, speaker})
 			}
-			item.Verified++
-			if result.Activated {
+		}
+		item.Speakers = len(targets)
+		if r.Only != nil && len(targets) == 0 {
+			continue
+		}
+		type outcome struct {
+			line        string
+			unconfirmed bool
+			activated   bool
+			exhausted   bool
+			recordErr   bool
+		}
+		outcomes := make([]outcome, len(targets))
+		gate := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for n, t := range targets {
+			wg.Add(1)
+			gate <- struct{}{}
+			go func() {
+				defer func() { <-gate; wg.Done() }()
+				call, cancel := context.WithTimeout(ctx, timeout)
+				result := r.Supplier.Query(call, account.Provider, uuid.NewString(), t.speaker)
+				cancel()
+				label := "speaker#" + strconv.Itoa(t.index+1)
+				// A count is only trusted when the supplier answered with one; transport
+				// doubt and rejections leave the speaker unverified and unchanged.
+				if result.Remaining == nil {
+					outcomes[n] = outcome{line: label + " unconfirmed", unconfirmed: true}
+					return
+				}
+				o := outcome{line: label + " remaining=" + strconv.Itoa(*result.Remaining) + " activated=" + strconv.FormatBool(result.Activated)}
+				if result.Activated {
+					o.activated = true
+				} else if *result.Remaining == 0 {
+					o.exhausted = true
+				}
+				if r.Execute {
+					if err := r.Store.RecordSupplierFacts(ctx, account.Provider.AccountID, t.speaker, SupplierFacts{Remaining: *result.Remaining, Activated: result.Activated}); err != nil {
+						o.recordErr = true
+						o.line += " record_failed"
+					}
+				}
+				outcomes[n] = o
+			}()
+		}
+		wg.Wait()
+		for _, o := range outcomes {
+			item.Lines = append(item.Lines, o.line)
+			switch {
+			case o.unconfirmed:
+				item.Unconfirmed++
+				continue
+			default:
+				item.Verified++
+			}
+			if o.activated {
 				item.Activated++
-			} else if *result.Remaining == 0 {
+			}
+			if o.exhausted {
 				item.Exhausted++
 			}
-			item.Lines = append(item.Lines, label+" remaining="+strconv.Itoa(*result.Remaining)+" activated="+strconv.FormatBool(result.Activated))
-			if !r.Execute {
-				continue
-			}
-			if err = r.Store.RecordSupplierFacts(ctx, account.Provider.AccountID, speaker, SupplierFacts{Remaining: *result.Remaining, Activated: result.Activated}); err != nil {
+			if o.recordErr {
 				item.Err++
-				item.Lines[len(item.Lines)-1] += " record_failed"
 			}
 		}
 		report.Accounts = append(report.Accounts, item)

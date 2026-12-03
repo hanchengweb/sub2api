@@ -269,6 +269,59 @@ claims requires disabling new clone creation; otherwise that version could claim
 speakers reserved for another organization. Existing assets must not be deleted
 to reclaim prepaid slots.
 
+### Slot inventory: per-slot detail, batch import, assignment (migration 257)
+
+Prepaid speakers no longer have to be pasted into an account's
+`extra.voice_clone_speaker_ids`. Migration 257 adds `imported_at` to
+`organization_voice_speaker_slots`, a `kind` (`set`/`assign`) to
+`organization_voice_slot_changes`, and the `organization_voice_slot_imports`
+audit table. A speaker imported for an account is offered to the groups that route
+to that account, exactly like a listed one, and still needs a verified supplier
+count (`remaining_trainings > 0`) and an organization reservation before it can
+train. Trainings are the supplier's own 15 per speaker, passed through 1:1.
+
+All routes are under `/api/v1/admin`. No response carries a full `speaker_id`, a
+key or account credentials: a slot has `slot_ref` (12 hex of a hash) and
+`slot_label` (`S_****` + last four characters).
+
+| Route | Purpose |
+|---|---|
+| `GET /voice-clone-slots/inventory?assignment=assigned\|unassigned&state=&limit=&offset=` | Platform inventory: `counts` (total, assigned, unassigned, allocatable, in_use, exhausted, retired, unverified, total_remaining_trainings) and one page of slots |
+| `GET /organization-services/:issuer/:environment/:organization_id/voice-clone-slots/items` | The slots reserved for one organization |
+| `POST /voice-clone-slots/import` | `{request_id, account_id, speaker_ids[<=200], reason}`; `Idempotency-Key` must equal `request_id` |
+| `POST /organization-services/.../voice-clone-slots/assign` | `{request_id, expected_user_id, expected_version, count, reason}`: adds `count` to the organization's total |
+
+A slot's `state` is `in_use` (held by a voice, even when it has no trainings
+left), else `retired`, else `unverified` (never confirmed with the supplier), else
+`exhausted` (`remaining_trainings = 0`), else `free`. `organization` is null for
+inventory that belongs to nobody.
+
+Import validates every entry (`S_` + up to 120 letters, digits, `_`, `-`), drops
+repeats within the request, leaves speakers already on record (under any account)
+untouched, and reports each entry by its position as `imported`, `invalid`,
+`duplicate` or `already_present`; entries are never echoed. It then runs the same
+read-only `get_voice` check as `cmd/voice-slot-reconcile` for the newly added
+speakers only, eight at a time, and records the result in the response and the
+audit receipt (`reconcile`: verified, unconfirmed, activated, exhausted). A speaker
+the supplier did not answer for stays unverified and is not offered; rerun
+`voice-slot-reconcile --execute` to check it again. The import is idempotent by
+`request_id`; the generic admin audit log omits the request body, and the
+`organization_voice_slot_imports` row keeps only masked labels. The account must be
+an active `volcengine_speech` API-key account at `https://openspeech.bytedance.com`
+(`409 voice_clone_slot_account_invalid` otherwise).
+
+Assignment reserves the speakers through the same transaction as setting a total
+(`PUT /voice-clone-slots`), so versions, locking, the `409` errors above and the
+receipt behave the same, and a retry with the same `request_id` returns the
+original receipt even after the version has moved on. The change is recorded in
+`organization_voice_slot_changes` with `kind = 'assign'`, the acting admin and the
+reason. The pool must hold enough verified, unreserved speakers routed to the
+organization, or it answers `409 voice_clone_slot_inventory_insufficient`.
+
+Keep migration 257's column and tables on application rollback. An application
+that predates it ignores imported speakers: they are never offered, so nothing is
+claimed through them.
+
 ### Automatic clone reclamation (migration 254)
 
 Migration 254 adds `last_used_at`, `organization_voice_member_states`,
