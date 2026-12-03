@@ -62,7 +62,7 @@ func TestVoiceInventoryListsMaskedSlotsAndCounts(t *testing.T) {
 	for _, secret := range []string{"S_a", "S_b", "S_c", "S_zero_left", "S_gone_abcd", "S_never_checked", "key-seven"} {
 		require.NotContains(t, string(raw), secret)
 	}
-	require.Contains(t, string(raw), "S_****abcd")
+	require.Contains(t, string(raw), "S_****abcd·")
 
 	// An organization sees only what is reserved for it, with its identity.
 	mine, err := store.SlotInventory(ctx, voiceassets.InventoryFilter{UserID: 1, Limit: 100}, false)
@@ -100,9 +100,9 @@ func TestVoiceImportAddsUnassignedSpeakersAndRecordsOneAuditRow(t *testing.T) {
 	require.Equal(t, 1, result.AlreadyPresent)
 	require.ElementsMatch(t, []voiceassets.Slot{{AccountID: 7, SpeakerID: "S_new1_aaaa"}, {AccountID: 7, SpeakerID: "S_new2_bbbb"}}, added)
 	require.Equal(t, []voiceassets.ImportLine{
-		{Index: 1, Label: "S_****aaaa", Status: "imported"}, {Index: 2, Label: "S_****bbbb", Status: "imported"},
-		{Index: 3, Label: "S_****aaaa", Status: "duplicate"}, {Index: 4, Status: "invalid"},
-		{Index: 5, Label: "S_****", Status: "already_present"}, {Index: 6, Status: "invalid"},
+		{Index: 1, Label: voiceassets.MaskSpeaker("S_new1_aaaa"), Status: "imported"}, {Index: 2, Label: voiceassets.MaskSpeaker("S_new2_bbbb"), Status: "imported"},
+		{Index: 3, Label: voiceassets.MaskSpeaker("S_new1_aaaa"), Status: "duplicate"}, {Index: 4, Status: "invalid"},
+		{Index: 5, Label: voiceassets.MaskSpeaker("S_a"), Status: "already_present"}, {Index: 6, Status: "invalid"},
 	}, result.Lines)
 	raw, err := json.Marshal(result)
 	require.NoError(t, err)

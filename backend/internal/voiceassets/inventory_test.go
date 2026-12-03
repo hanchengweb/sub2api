@@ -2,6 +2,9 @@ package voiceassets
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,8 +17,10 @@ import (
 )
 
 func TestSlotReferenceAndLabelDoNotRevealTheSpeaker(t *testing.T) {
-	require.Equal(t, "S_****wxyz", MaskSpeaker("S_abcdefghijklmnopwxyz"))
-	require.Equal(t, "S_****", MaskSpeaker("S_a"), "a short id keeps nothing")
+	sum := sha256.Sum256([]byte("S_abcdefghijklmnopwxyz"))
+	require.Equal(t, "S_****wxyz·"+hex.EncodeToString(sum[:])[:4], MaskSpeaker("S_abcdefghijklmnopwxyz"))
+	short := sha256.Sum256([]byte("S_a"))
+	require.Equal(t, "S_****·"+hex.EncodeToString(short[:])[:4], MaskSpeaker("S_a"), "a short id keeps no tail")
 	ref := SlotRef(7, "S_abcdefghijklmnopwxyz")
 	require.Len(t, ref, 12)
 	require.Equal(t, ref, SlotRef(7, "S_abcdefghijklmnopwxyz"))
@@ -25,11 +30,54 @@ func TestSlotReferenceAndLabelDoNotRevealTheSpeaker(t *testing.T) {
 
 func TestParseImportReportsPositionsAndNeverEchoesInput(t *testing.T) {
 	valid, lines := ParseImport([]string{"S_first_0001", "  S_second_0002\t", "S_first_0001", "", "secret-token", "S_" + strings.Repeat("a", 121), "S_ok-1_2"})
-	require.Equal(t, []ImportEntry{{1, "S_first_0001"}, {2, "S_second_0002"}, {7, "S_ok-1_2"}}, valid)
+	require.Equal(t, []ImportEntry{
+		{1, "S_first_0001", MaskSpeaker("S_first_0001")}, {2, "S_second_0002", MaskSpeaker("S_second_0002")}, {7, "S_ok-1_2", MaskSpeaker("S_ok-1_2")},
+	}, valid)
 	require.Equal(t, []ImportLine{
-		{Index: 3, Label: "S_****0001", Status: ImportDuplicate},
+		{Index: 3, Label: MaskSpeaker("S_first_0001"), Status: ImportDuplicate},
 		{Index: 4, Status: ImportInvalid}, {Index: 5, Status: ImportInvalid}, {Index: 6, Status: ImportInvalid},
 	}, lines)
+	require.True(t, strings.HasPrefix(lines[0].Label, "S_****0001·"))
+}
+
+func TestMaskSpeakersTellsSpeakersWithTheSameTailApart(t *testing.T) {
+	// Seven speakers whose last four characters are identical, as on production.
+	var ids []string
+	for i := 0; i < 7; i++ {
+		ids = append(ids, fmt.Sprintf("S_%02dxxxxxxxxxxxxzpf2", i))
+	}
+	labels := MaskSpeakers(ids)
+	seen := map[string]bool{}
+	for _, id := range ids {
+		label := labels[id]
+		require.Regexp(t, `^S_\*\*\*\*zpf2·[0-9a-f]{4}$`, label)
+		require.False(t, seen[label], "two speakers share %s", label)
+		seen[label] = true
+		// Nothing of the speaker shows beyond its last four characters.
+		require.NotContains(t, label, id[2:len(id)-4])
+		require.Equal(t, label, MaskSpeakers(append([]string{id}, ids...))[id], "a label does not depend on which batch asked for it")
+	}
+	require.Equal(t, labels[ids[0]], MaskSpeakers([]string{ids[0], ids[0]})[ids[0]], "a repeated speaker keeps its label")
+}
+
+func TestMaskSpeakersLengthensTheHashOnlyForSpeakersWhoseLabelsCollide(t *testing.T) {
+	// Search for two speakers with the same tail and the same first four hash digits.
+	byLabel := map[string]string{}
+	var a, b string
+	for i := 0; a == ""; i++ {
+		id := fmt.Sprintf("S_%d_tail", i)
+		label := MaskSpeaker(id)
+		if other, ok := byLabel[label]; ok {
+			a, b = other, id
+		}
+		byLabel[label] = id
+	}
+	other := "S_unrelated_tail"
+	labels := MaskSpeakers([]string{a, b, other})
+	require.Regexp(t, `^S_\*\*\*\*tail·[0-9a-f]{6,}$`, labels[a])
+	require.Regexp(t, `^S_\*\*\*\*tail·[0-9a-f]{6,}$`, labels[b])
+	require.NotEqual(t, labels[a], labels[b])
+	require.Len(t, labels[other], len("S_****tail·")+4, "a speaker with no collision keeps four digits")
 }
 
 func TestSlotImportAndAssignValidation(t *testing.T) {

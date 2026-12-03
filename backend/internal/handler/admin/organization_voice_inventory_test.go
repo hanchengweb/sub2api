@@ -32,7 +32,7 @@ func (m *voiceInventoryFixture) inventory(f voiceassets.InventoryFilter) *voicea
 	m.filter = f
 	ten := 10
 	return &voiceassets.Inventory{Matched: 1, Limit: f.Limit, Offset: f.Offset, Counts: &voiceassets.InventoryCounts{Total: 1},
-		Slots: []voiceassets.SlotDetail{{Ref: "0123456789ab", Label: "S_****abcd", AccountID: 7, State: "free", RemainingTrainings: &ten, MaxTrainings: 15}}}
+		Slots: []voiceassets.SlotDetail{{Ref: "0123456789ab", Label: "S_****abcd·3f9a", AccountID: 7, State: "free", RemainingTrainings: &ten, MaxTrainings: 15}}}
 }
 func (m *voiceInventoryFixture) SlotInventory(_ context.Context, f voiceassets.InventoryFilter) (*voiceassets.Inventory, error) {
 	return m.inventory(f), m.err
@@ -86,7 +86,7 @@ func TestVoiceInventoryEndpointsReturnMaskedSlotsOnly(t *testing.T) {
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
 	slot := payload["data"].(map[string]any)["slots"].([]any)[0].(map[string]any)
-	require.Equal(t, "S_****abcd", slot["slot_label"])
+	require.Equal(t, "S_****abcd·3f9a", slot["slot_label"])
 	require.Equal(t, 10.0, slot["remaining_trainings"])
 	require.Equal(t, 15.0, slot["max_trainings"])
 	require.NotContains(t, slot, "speaker_id")

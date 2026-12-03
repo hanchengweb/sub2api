@@ -282,7 +282,9 @@ train. Trainings are the supplier's own 15 per speaker, passed through 1:1.
 
 All routes are under `/api/v1/admin`. No response carries a full `speaker_id`, a
 key or account credentials: a slot has `slot_ref` (12 hex of a hash) and
-`slot_label` (`S_****` + last four characters).
+`slot_label` (`S_****` + last four characters + `·` + the first four hex digits
+of the speaker's SHA-256, e.g. `S_****zpf2·3f9a`; the digits grow to six or more
+only for speakers whose labels would otherwise repeat in the same list or import).
 
 | Route | Purpose |
 |---|---|

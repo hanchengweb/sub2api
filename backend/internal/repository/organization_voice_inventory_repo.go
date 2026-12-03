@@ -85,6 +85,7 @@ func (r *organizationVoiceAssetRepository) SlotInventory(ctx context.Context, f 
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	var speakers []string
 	for rows.Next() {
 		var (
 			d         voiceassets.SlotDetail
@@ -97,7 +98,8 @@ func (r *organizationVoiceAssetRepository) SlotInventory(ctx context.Context, f 
 		if err = rows.Scan(&d.AccountID, &speaker, &d.State, &owner, &remaining, &d.RetiredReason, &synced, &org.OrganizationID, &org.OrganizationIssuer, &org.OrganizationEnvironment); err != nil {
 			return nil, err
 		}
-		d.Ref, d.Label, d.MaxTrainings = voiceassets.SlotRef(d.AccountID, speaker), voiceassets.MaskSpeaker(speaker), voiceassets.MaxTrainingsPerSlot
+		d.Ref, d.MaxTrainings = voiceassets.SlotRef(d.AccountID, speaker), voiceassets.MaxTrainingsPerSlot
+		speakers = append(speakers, speaker)
 		if remaining.Valid {
 			v := int(remaining.Int32)
 			d.RemainingTrainings = &v
@@ -113,6 +115,11 @@ func (r *organizationVoiceAssetRepository) SlotInventory(ctx context.Context, f 
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
+	}
+	// Labels are made over the whole page so that no two rows share one.
+	labels := voiceassets.MaskSpeakers(speakers)
+	for i := range out.Slots {
+		out.Slots[i].Label = labels[speakers[i]]
 	}
 	return out, nil
 }
@@ -193,7 +200,7 @@ func (r *organizationVoiceAssetRepository) ImportSlots(ctx context.Context, chan
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_voice_speaker_slots WHERE speaker_id=$1)`, entry.SpeakerID).Scan(&exists); err != nil {
 			return nil, nil, false, err
 		}
-		line := voiceassets.ImportLine{Index: entry.Index, Label: voiceassets.MaskSpeaker(entry.SpeakerID), Status: voiceassets.ImportAlreadyPresent}
+		line := voiceassets.ImportLine{Index: entry.Index, Label: entry.Label, Status: voiceassets.ImportAlreadyPresent}
 		if !exists {
 			var res sql.Result
 			res, err = tx.ExecContext(ctx, `INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,imported_at) VALUES($1,$2,NOW()) ON CONFLICT DO NOTHING`, change.AccountID, entry.SpeakerID)
