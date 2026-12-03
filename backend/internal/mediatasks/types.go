@@ -22,6 +22,9 @@ const (
 	MaxModelImageDimension = 8192
 	MaxModelImagePixels    = 32_000_000
 	MaxModel3DRequestBytes = 4*((MaxModelImageBytes+2)/3) + (16 << 10)
+	// ReconciledNoOutputCode marks an audio task that stayed unresolved with no
+	// output and was settled as a failure by the reconciliation.
+	ReconciledNoOutputCode = "media_reconciled_no_output"
 )
 
 var (
@@ -76,9 +79,20 @@ func ErrorMessage(code string) string {
 		return "官方服务拒绝了本次参数，请检查生成设置。"
 	case "model3d_upload_failed":
 		return "参考图片上传失败，本次未提交3D生成，请保留原任务编号。"
+	case "speech_provider_rejected":
+		return "官方语音服务返回错误，本次未生成音频、不扣减额度，请使用新的请求编号重试。"
+	case ReconciledNoOutputCode:
+		return "任务长时间未得到结果且没有音频，已按失败结算、不扣减额度，请使用新的请求编号重试。"
 	default:
 		return "生成结果需要核对，请查询原任务，勿重复生成。"
 	}
+}
+
+// ProviderError is the supplier's own error code with a short redacted message.
+// It is kept for diagnosis only and never leaves the service in task responses.
+type ProviderError struct {
+	Code    string
+	Message string
 }
 
 type Usage struct {
@@ -87,25 +101,26 @@ type Usage struct {
 	ProviderUsage json.RawMessage `json:"provider_usage,omitempty"`
 }
 type Task struct {
-	ID              string     `json:"id"`
-	Object          string     `json:"object"`
-	Kind            string     `json:"kind"`
-	Model           string     `json:"model"`
-	Status          string     `json:"status"`
-	Progress        int        `json:"progress"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	ContentType     string     `json:"content_type,omitempty"`
-	Error           *TaskError `json:"error,omitempty"`
-	Usage           Usage      `json:"usage"`
-	Owner           Owner      `json:"-"`
-	RequestID       string     `json:"-"`
-	Digest          string     `json:"-"`
-	QuotaRequestID  string     `json:"-"`
-	AccountID       int64      `json:"-"`
-	ProviderID      string     `json:"-"`
-	LeaseUntil      time.Time  `json:"-"`
-	SettlementUnits *int64     `json:"-"`
+	ID              string         `json:"id"`
+	Object          string         `json:"object"`
+	Kind            string         `json:"kind"`
+	Model           string         `json:"model"`
+	Status          string         `json:"status"`
+	Progress        int            `json:"progress"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	ContentType     string         `json:"content_type,omitempty"`
+	Error           *TaskError     `json:"error,omitempty"`
+	Usage           Usage          `json:"usage"`
+	Owner           Owner          `json:"-"`
+	RequestID       string         `json:"-"`
+	Digest          string         `json:"-"`
+	QuotaRequestID  string         `json:"-"`
+	AccountID       int64          `json:"-"`
+	ProviderID      string         `json:"-"`
+	LeaseUntil      time.Time      `json:"-"`
+	SettlementUnits *int64         `json:"-"`
+	ProviderError   *ProviderError `json:"-"`
 }
 
 // No task input, credentials or signed download URL is persisted by this store.
@@ -140,6 +155,7 @@ type Outcome struct {
 	Content                                    []byte
 	ProviderUsage                              json.RawMessage
 	SettlementUnits                            *int64
+	ProviderError                              *ProviderError
 }
 type Supplier interface {
 	Submit(context.Context, Provider, Owner, string, Request) Outcome

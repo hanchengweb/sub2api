@@ -21,7 +21,7 @@ func voiceSlotTestDB(t *testing.T, migrate bool) (*sql.DB, voiceassets.Store, vo
 	db, _ := mediaQuotaTestDB(t)
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	files := []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql"}
+	files := []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "258_media_task_provider_error_reconcile.sql"}
 	if migrate {
 		files = append(files, "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql", "257_voice_slot_inventory_import.sql")
 	}

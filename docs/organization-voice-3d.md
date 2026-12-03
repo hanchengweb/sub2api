@@ -110,12 +110,45 @@ Terminal state and output commit before quantity settlement. Authenticated GET
 reconciles a missed settlement without generating again. Concurrent polls settle
 the committed terminal record. HTTP 408/499, transport failures, incomplete audio,
 missing terminal SSE success and unsafe/unavailable output retain the reservation.
-There is no timeout refund. Explicit operator reconciliation is required for an
-unrecoverable speech submission or a task lost before a provider ID was saved.
+There is no timeout refund. A supplier error that arrives before any audio is a
+definite failure (below); everything else that is unresolved needs the reconciliation
+in the next section, or an operator, for an unrecoverable speech submission or a task lost before a provider ID was saved.
 
 Speech scene/emotion presets combine into one documented TTS2 `context_texts`
 instruction. They do not claim TTS1 numerical emotion control or guarantee voice
 quality. Image-to-3D defaults to unavailable; costly/premium profiles are rejected.
+
+## Speech failures and unresolved audio (migration 258)
+
+**Definite failure.** When the supplier answers a speech request with an error
+event before any audio and before the terminal event, the task is `failed`,
+settles zero and releases its reservation. Error code `speech_provider_rejected`
+(or the existing `media_provider_unauthorized` / `media_provider_rejected` for the
+two known supplier codes); the response tells the caller to retry with a new
+request ID, because the same ID replays this task. Only an explicit supplier answer
+counts: a transport error, a non-200 other than the known 4xx refusals, a stream
+that is cut or malformed, and any error after audio or after the terminal event
+stay `indeterminate` and keep the reservation.
+
+**Supplier error kept for diagnosis.** `provider_error_code` (the supplier's own
+code, or `http_<status>` for a refused HTTP request) and `provider_error_message`
+(at most 160 characters, with URLs and long identifier-like tokens replaced by
+`[redacted]`; never the input text or a key) are stored on the task row and logged
+once as `media_task provider_error ...`. They are not part of any task response.
+
+**Reconciliation of unresolved audio.** A sweep runs hourly (first run a minute
+after start, only while `WXM_OFFICIAL_MEDIA_ENABLED=true`). It selects tasks with
+`kind='audio'`, `status='indeterminate'`, no output bytes and no change for more
+than 24 hours, and logs `media_reconcile ...` with counts, units, the oldest
+timestamp, counts by error code and up to 20 task IDs. By default it only reports.
+With `WXM_MEDIA_RECONCILE_EXECUTE=true` it also marks each task `failed` with error
+code `media_reconciled_no_output`, settles zero and releases the reservation, one
+transaction per task and at most 200 tasks per sweep, and writes one row to
+`organization_media_task_reconciliations` (previous status and error code, supplier
+code, quantity, released units, since when). Tasks with output, younger tasks and
+all 3D tasks are never touched. Nothing is resubmitted and no price changes. The
+backlog that exists before this change should be rehearsed on a copy first; turning
+the switch on settles it at the next sweep.
 
 ## Organization clone-slot administration
 

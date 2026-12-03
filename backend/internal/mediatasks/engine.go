@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 )
@@ -137,6 +138,11 @@ func (e *Engine) apply(ctx context.Context, t *Task, out Outcome) error {
 	}
 	t.ContentType = out.ContentType
 	t.SettlementUnits = out.SettlementUnits
+	if out.ProviderError != nil {
+		t.ProviderError = out.ProviderError
+		// Only the supplier code and the redacted message are logged, never input.
+		log.Printf("media_task provider_error task_id=%s kind=%s model=%s status=%s error_code=%s provider_code=%s provider_message=%q", t.ID, t.Kind, t.Model, t.Status, out.ErrorCode, out.ProviderError.Code, out.ProviderError.Message)
+	}
 	if out.Status == "succeeded" {
 		n := t.Usage.Quantity
 		t.SettlementUnits = &n

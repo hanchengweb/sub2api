@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type OfficialSupplier struct {
@@ -29,19 +31,53 @@ func rejected(code string) Outcome {
 	z := int64(0)
 	return Outcome{Status: "failed", ErrorCode: code, SettlementUnits: &z}
 }
+
+// withProviderError attaches the supplier's own code and a redacted message.
+func withProviderError(o Outcome, code, message string) Outcome {
+	o.ProviderError = &ProviderError{Code: code, Message: SanitizeProviderMessage(message)}
+	return o
+}
+
+const providerMessageLimit = 160
+
+// SanitizeProviderMessage keeps a short diagnostic line from a supplier error.
+// Anything that could be a credential, speaker or request identifier (a long token
+// holding a digit), a URL, or non-text characters is removed, so neither keys nor
+// synthesized text can be stored through an error message.
+func SanitizeProviderMessage(message string) string {
+	fields := strings.FieldsFunc(message, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		switch {
+		case strings.Contains(f, "://") || strings.HasPrefix(f, "S_"):
+			f = "[redacted]"
+		case len(f) >= 10 && strings.IndexFunc(f, unicode.IsDigit) >= 0:
+			f = "[redacted]"
+		}
+		out = append(out, f)
+	}
+	text := strings.Join(out, " ")
+	if r := []rune(text); len(r) > providerMessageLimit {
+		text = string(r[:providerMessageLimit])
+	}
+	return strings.ToValidUTF8(text, "")
+}
+
 func rejectedHTTP(status int) Outcome {
+	var out Outcome
 	switch status {
 	case 401, 403:
-		return rejected("media_provider_unauthorized")
+		out = rejected("media_provider_unauthorized")
 	case 402:
-		return rejected("media_provider_balance_insufficient")
+		out = rejected("media_provider_balance_insufficient")
 	case 429:
-		return rejected("media_provider_rate_limited")
+		out = rejected("media_provider_rate_limited")
 	case 400, 404, 405, 413, 415, 422:
-		return rejected("media_provider_rejected")
+		out = rejected("media_provider_rejected")
 	default:
 		return uncertain("media_submit_indeterminate")
 	}
+	return withProviderError(out, "http_"+strconv.Itoa(status), "")
 }
 func (s *OfficialSupplier) Submit(ctx context.Context, p Provider, o Owner, requestID string, r Request) Outcome {
 	if p.Kind == Audio {
@@ -181,6 +217,13 @@ func (s *OfficialSupplier) speech(ctx context.Context, p Provider, o Owner, requ
 	}
 	return ParseSpeechSSE(res.Body)
 }
+func providerMessage(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return ""
+	}
+	return text
+}
 func ParseSpeechSSE(reader io.Reader) Outcome {
 	scanner := bufio.NewScanner(io.LimitReader(reader, 24<<20))
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
@@ -193,9 +236,10 @@ func ParseSpeechSSE(reader io.Reader) Outcome {
 			continue
 		}
 		var event struct {
-			Code  *int            `json:"code"`
-			Data  string          `json:"data"`
-			Usage json.RawMessage `json:"usage"`
+			Code    *int            `json:"code"`
+			Message json.RawMessage `json:"message"`
+			Data    string          `json:"data"`
+			Usage   json.RawMessage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &event) != nil || event.Code == nil {
 			return uncertain("speech_stream_invalid")
@@ -225,16 +269,23 @@ func ParseSpeechSSE(reader io.Reader) Outcome {
 			}
 		case 45000000:
 			if len(audio) == 0 && !terminal {
-				return rejected("media_provider_unauthorized")
+				return withProviderError(rejected("media_provider_unauthorized"), "45000000", providerMessage(event.Message))
 			}
-			return uncertain("speech_provider_failed")
+			return withProviderError(uncertain("speech_provider_failed"), "45000000", providerMessage(event.Message))
 		case 40402003:
 			if len(audio) == 0 && !terminal {
-				return rejected("media_provider_rejected")
+				return withProviderError(rejected("media_provider_rejected"), "40402003", providerMessage(event.Message))
 			}
-			return uncertain("speech_provider_failed")
+			return withProviderError(uncertain("speech_provider_failed"), "40402003", providerMessage(event.Message))
 		default:
-			return uncertain("speech_provider_failed")
+			// An explicit provider error before any audio is a definite failure: no
+			// output exists, so the task settles zero and releases its reservation.
+			// After audio or a terminal event the outcome is still unknown.
+			code := strconv.Itoa(*event.Code)
+			if len(audio) == 0 && !terminal {
+				return withProviderError(rejected("speech_provider_rejected"), code, providerMessage(event.Message))
+			}
+			return withProviderError(uncertain("speech_provider_failed"), code, providerMessage(event.Message))
 		}
 	}
 	if scanner.Err() != nil || !terminal || !ValidMP3(audio) {

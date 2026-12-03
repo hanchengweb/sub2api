@@ -25,6 +25,9 @@ type OrganizationMediaTaskHandler struct {
 	voices      *voiceassets.Service
 	reclaim     *voiceassets.Reclaimer
 	stopReclaim func()
+	// stopReconcile ends the unresolved-audio sweep, which only reports unless
+	// WXM_MEDIA_RECONCILE_EXECUTE is true.
+	stopReconcile func()
 }
 
 func NewOrganizationMediaTaskHandler(store mediatasks.Store, assets voiceassets.Store, accounts service.AccountRepository, quota service.OrganizationMediaQuotaRepository, groups service.GroupRepository, composite *service.CompositeRouteResolver) *OrganizationMediaTaskHandler {
@@ -40,12 +43,20 @@ func NewOrganizationMediaTaskHandler(store mediatasks.Store, assets voiceassets.
 	voices.Reclaim = reclaim
 	engine := mediatasks.NewEngine(store, mediaTaskQuota{quota}, routes, mediatasks.NewOfficialSupplier())
 	engine.VoiceAssets = voices
-	return &OrganizationMediaTaskHandler{engine: engine, voices: voices, reclaim: reclaim, stopReclaim: reclaim.Start(), enabled: os.Getenv("WXM_OFFICIAL_MEDIA_ENABLED") == "true"}
+	enabled := os.Getenv("WXM_OFFICIAL_MEDIA_ENABLED") == "true"
+	stopReconcile := func() {}
+	if reconcileStore, ok := store.(mediatasks.ReconcileStore); ok && enabled {
+		stopReconcile = (&mediatasks.Reconciler{Store: reconcileStore, Config: mediatasks.ReconcileConfigFromEnv()}).Start()
+	}
+	return &OrganizationMediaTaskHandler{engine: engine, voices: voices, reclaim: reclaim, stopReclaim: reclaim.Start(), stopReconcile: stopReconcile, enabled: enabled}
 }
 
 func (h *OrganizationMediaTaskHandler) Stop() {
 	if h != nil && h.stopReclaim != nil {
 		h.stopReclaim()
+	}
+	if h != nil && h.stopReconcile != nil {
+		h.stopReconcile()
 	}
 }
 func mediaTaskError(c *gin.Context, err error) {
