@@ -20,7 +20,7 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 	db, _ := mediaQuotaTestDB(t)
 	tx, e := db.Begin()
 	require.NoError(t, e)
-	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql", "257_voice_slot_inventory_import.sql"} {
+	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql", "257_voice_slot_inventory_import.sql", "258_media_task_provider_error_reconcile.sql"} {
 		migration, e := os.ReadFile("../../migrations/" + file)
 		require.NoError(t, e)
 		_, e = tx.Exec(string(migration))
@@ -78,7 +78,7 @@ func TestOrganizationMediaTaskActorScopeAndQuotaIdentity(t *testing.T) {
 	db, q := mediaQuotaTestDB(t)
 	tx, e := db.Begin()
 	require.NoError(t, e)
-	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql"} {
+	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "258_media_task_provider_error_reconcile.sql"} {
 		b, e := os.ReadFile("../../migrations/" + file)
 		require.NoError(t, e)
 		_, e = tx.Exec(string(b))

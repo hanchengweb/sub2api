@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 )
@@ -137,6 +138,11 @@ func (e *Engine) apply(ctx context.Context, t *Task, out Outcome) error {
 	}
 	t.ContentType = out.ContentType
 	t.SettlementUnits = out.SettlementUnits
+	if out.ProviderError != nil {
+		t.ProviderError = out.ProviderError
+		// Only the supplier code and the redacted message are logged, never input.
+		log.Printf("media_task provider_error task_id=%s kind=%s model=%s status=%s error_code=%s provider_code=%s provider_message=%q", t.ID, t.Kind, t.Model, t.Status, out.ErrorCode, out.ProviderError.Code, out.ProviderError.Message)
+	}
 	if out.Status == "succeeded" {
 		n := t.Usage.Quantity
 		t.SettlementUnits = &n
@@ -194,7 +200,9 @@ func (e *Engine) Get(ctx context.Context, o Owner, kind, id string) (*Task, erro
 		}
 		return t.Public(), nil
 	}
-	if time.Now().After(t.LeaseUntil) {
+	// An already unresolved task is left as it is: rewriting it would replace its
+	// error code and restart the clock the reconciliation measures from.
+	if t.Status != "indeterminate" && time.Now().After(t.LeaseUntil) {
 		t.Status = "indeterminate"
 		t.Error = &TaskError{Code: "media_submit_indeterminate", Message: "任务结果待核对，请勿重新提交。"}
 		t.UpdatedAt = time.Now().UTC()

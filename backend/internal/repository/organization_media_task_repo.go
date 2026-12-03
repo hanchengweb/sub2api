@@ -14,12 +14,12 @@ func NewOrganizationMediaTaskRepository(db *sql.DB) mediatasks.Store {
 	return &organizationMediaTaskRepository{db: db}
 }
 
-const organizationMediaTaskColumns = `id,user_id,api_key_id,group_id,actor_id,request_id::text,digest,quota_request_id,kind,model,account_id,provider_id,status,progress,quantity,settlement_units,COALESCE(provider_usage,'null'::jsonb),error_code,content_type,lease_until,created_at,updated_at`
+const organizationMediaTaskColumns = `id,user_id,api_key_id,group_id,actor_id,request_id::text,digest,quota_request_id,kind,model,account_id,provider_id,status,progress,quantity,settlement_units,COALESCE(provider_usage,'null'::jsonb),error_code,content_type,lease_until,created_at,updated_at,provider_error_code,provider_error_message`
 
 func scanOrganizationMediaTask(row interface{ Scan(...any) error }) (*mediatasks.Task, error) {
 	t := new(mediatasks.Task)
-	var code string
-	err := row.Scan(&t.ID, &t.Owner.UserID, &t.Owner.APIKeyID, &t.Owner.GroupID, &t.Owner.ActorID, &t.RequestID, &t.Digest, &t.QuotaRequestID, &t.Kind, &t.Model, &t.AccountID, &t.ProviderID, &t.Status, &t.Progress, &t.Usage.Quantity, &t.SettlementUnits, &t.Usage.ProviderUsage, &code, &t.ContentType, &t.LeaseUntil, &t.CreatedAt, &t.UpdatedAt)
+	var code, providerCode, providerMessage string
+	err := row.Scan(&t.ID, &t.Owner.UserID, &t.Owner.APIKeyID, &t.Owner.GroupID, &t.Owner.ActorID, &t.RequestID, &t.Digest, &t.QuotaRequestID, &t.Kind, &t.Model, &t.AccountID, &t.ProviderID, &t.Status, &t.Progress, &t.Usage.Quantity, &t.SettlementUnits, &t.Usage.ProviderUsage, &code, &t.ContentType, &t.LeaseUntil, &t.CreatedAt, &t.UpdatedAt, &providerCode, &providerMessage)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, mediatasks.ErrNotFound
 	}
@@ -28,6 +28,9 @@ func scanOrganizationMediaTask(row interface{ Scan(...any) error }) (*mediatasks
 	}
 	if code != "" {
 		t.Error = &mediatasks.TaskError{Code: code, Message: mediatasks.ErrorMessage(code)}
+	}
+	if providerCode != "" || providerMessage != "" {
+		t.ProviderError = &mediatasks.ProviderError{Code: providerCode, Message: providerMessage}
 	}
 	return t, nil
 }
@@ -76,13 +79,17 @@ func (r *organizationMediaTaskRepository) Update(ctx context.Context, t *mediata
 	if t.Error != nil {
 		code = t.Error.Code
 	}
+	providerCode, providerMessage := "", ""
+	if t.ProviderError != nil {
+		providerCode, providerMessage = t.ProviderError.Code, t.ProviderError.Message
+	}
 	var usage any
 	if len(t.Usage.ProviderUsage) > 0 {
 		usage = string(t.Usage.ProviderUsage)
 	}
 	// Terminal results are immutable. Concurrent authenticated polls can neither
 	// overwrite an output nor reverse a settled outcome.
-	_, err := r.db.ExecContext(ctx, `UPDATE organization_media_tasks SET status=$2,progress=$3,provider_id=CASE WHEN $4<>'' THEN $4 ELSE provider_id END,provider_usage=COALESCE($5::jsonb,provider_usage),error_code=$6,content_type=CASE WHEN $7<>'' THEN $7 ELSE content_type END,content=COALESCE($8,content),settlement_units=COALESCE($9,settlement_units),updated_at=NOW() WHERE id=$1 AND status NOT IN ('succeeded','failed')`, t.ID, t.Status, t.Progress, t.ProviderID, usage, code, t.ContentType, content, t.SettlementUnits)
+	_, err := r.db.ExecContext(ctx, `UPDATE organization_media_tasks SET status=$2,progress=$3,provider_id=CASE WHEN $4<>'' THEN $4 ELSE provider_id END,provider_usage=COALESCE($5::jsonb,provider_usage),error_code=$6,content_type=CASE WHEN $7<>'' THEN $7 ELSE content_type END,content=COALESCE($8,content),settlement_units=COALESCE($9,settlement_units),provider_error_code=CASE WHEN $10<>'' THEN $10 ELSE provider_error_code END,provider_error_message=CASE WHEN $10<>'' THEN $11 ELSE provider_error_message END,updated_at=NOW() WHERE id=$1 AND status NOT IN ('succeeded','failed')`, t.ID, t.Status, t.Progress, t.ProviderID, usage, code, t.ContentType, content, t.SettlementUnits, providerCode, providerMessage)
 	return err
 }
 func (r *organizationMediaTaskRepository) Content(ctx context.Context, o mediatasks.Owner, kind, id string) ([]byte, string, error) {
