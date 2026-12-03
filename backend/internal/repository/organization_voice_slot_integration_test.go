@@ -23,7 +23,7 @@ func voiceSlotTestDB(t *testing.T, migrate bool) (*sql.DB, voiceassets.Store, vo
 	require.NoError(t, err)
 	files := []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql"}
 	if migrate {
-		files = append(files, "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql")
+		files = append(files, "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql", "257_voice_slot_inventory_import.sql")
 	}
 	for _, file := range files {
 		raw, e := os.ReadFile("../../migrations/" + file)
@@ -274,6 +274,7 @@ func TestVoiceSlotMigrationAdoptsHistoricalDeletedClaims(t *testing.T) {
 	// 253 returns the finished deleted claim; a legacy organization gives it back
 	// to the shared pool, marked as trained by this platform.
 	applyVoiceMigration(t, db, "253_organization_voice_slot_release.sql")
+	applyVoiceMigration(t, db, "257_voice_slot_inventory_import.sql")
 	var allocated sql.NullInt64
 	var released bool
 	require.NoError(t, db.QueryRow(`SELECT allocated_user_id,released_at IS NOT NULL FROM organization_voice_speaker_slots WHERE speaker_id='S_historical' AND asset_id IS NULL`).Scan(&allocated, &released))
@@ -319,6 +320,7 @@ func TestVoiceSlotMigrationReturnsManagedDeletedClaimsOnly(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM organization_voice_speaker_slots WHERE asset_id IS NOT NULL`).Scan(&held))
 	require.Equal(t, 3, held)
 	applyVoiceMigration(t, db, "253_organization_voice_slot_release.sql")
+	applyVoiceMigration(t, db, "257_voice_slot_inventory_import.sql")
 	// The released speaker counts as available once the supplier confirmed it.
 	_, err = db.Exec(`UPDATE organization_voice_speaker_slots SET remaining_trainings=14 WHERE speaker_id='S_a'`)
 	require.NoError(t, err)

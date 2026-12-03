@@ -29,6 +29,7 @@ type OrganizationMediaTaskHandler struct {
 
 func NewOrganizationMediaTaskHandler(store mediatasks.Store, assets voiceassets.Store, accounts service.AccountRepository, quota service.OrganizationMediaQuotaRepository, groups service.GroupRepository, composite *service.CompositeRouteResolver) *OrganizationMediaTaskHandler {
 	routes := mediaTaskRoutes{accounts: accounts, groups: groups, composite: composite}
+	routes.imported, _ = assets.(voiceassets.ImportedSlotSource)
 	voices := &voiceassets.Service{Store: assets, Routes: routes, Supplier: voiceassets.NewOfficialSupplier()}
 	config, err := voiceassets.ReclaimConfigFromEnv()
 	if err != nil {
@@ -244,6 +245,8 @@ type mediaTaskRoutes struct {
 	accounts  service.AccountRepository
 	groups    service.GroupRepository
 	composite *service.CompositeRouteResolver
+	// imported lists speakers an operator imported into an account's inventory.
+	imported voiceassets.ImportedSlotSource
 }
 
 func (r mediaTaskRoutes) allowed(ctx context.Context, o mediatasks.Owner, kind, model string) bool {

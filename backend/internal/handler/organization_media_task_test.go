@@ -2,12 +2,14 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/mediatasks"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/voiceassets"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -143,6 +145,36 @@ func TestCloneSlotsRequireExplicitPublishedModelAndPrepaidAllowList(t *testing.T
 	slots, err = r.CloneSlots(context.Background(), o)
 	require.NoError(t, err)
 	require.Empty(t, slots)
+}
+
+type importedSlotsFixture struct {
+	slots map[int64][]voiceassets.Slot
+	err   error
+}
+
+func (f importedSlotsFixture) ImportedSlots(_ context.Context, account int64) ([]voiceassets.Slot, error) {
+	return f.slots[account], f.err
+}
+
+func TestCloneSlotsOfferImportedSpeakersOfRoutedAccountsOnly(t *testing.T) {
+	a := nativeMediaAccount(mediatasks.Audio)
+	a.Extra["voice_clone_speaker_ids"] = []string{"S_prepaid"}
+	a.Credentials["model_mapping"] = map[string]any{mediatasks.CloneModel: mediatasks.CloneModel}
+	repo := &mediaTaskAccountRepoFixture{accounts: []service.Account{a}}
+	imported := importedSlotsFixture{slots: map[int64][]voiceassets.Slot{
+		a.ID: {{AccountID: a.ID, SpeakerID: "S_imported"}, {AccountID: a.ID, SpeakerID: "S_prepaid"}},
+		// An account the group does not route to is never consulted.
+		a.ID + 100: {{AccountID: a.ID + 100, SpeakerID: "S_elsewhere"}},
+	}}
+	r := mediaTaskRoutes{accounts: repo, groups: mediaTaskGroupRepoFixture{group: publishedMediaGroup(mediatasks.CloneModel)}, imported: imported}
+	o := mediatasks.Owner{UserID: 1, GroupID: 7}
+	slots, err := r.CloneSlots(context.Background(), o)
+	require.NoError(t, err)
+	// Listed and imported speakers are both offered; the duplicate collapses.
+	require.Equal(t, []voiceassets.Slot{{AccountID: a.ID, SpeakerID: "S_imported"}, {AccountID: a.ID, SpeakerID: "S_prepaid"}}, voiceassets.SortedSlots(slots))
+	r.imported = importedSlotsFixture{err: errors.New("db down")}
+	_, err = r.CloneSlots(context.Background(), o)
+	require.ErrorIs(t, err, mediatasks.ErrUnavailable)
 }
 func TestOrganizationMediaReopenUsesOriginalAccountAndGroup(t *testing.T) {
 	repo := &mediaTaskAccountRepoFixture{accounts: []service.Account{nativeMediaAccount(mediatasks.Model3D)}}

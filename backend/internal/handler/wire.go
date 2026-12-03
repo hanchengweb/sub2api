@@ -200,6 +200,7 @@ func ProvideHandlers(
 	_ *service.IdempotencyCleanupService,
 ) *Handlers {
 	adminHandlers.APIKey.SetVoiceSlotManager(organizationMediaTasks.voices)
+	adminHandlers.APIKey.SetVoiceInventoryManager(organizationMediaTasks.voices)
 	return &Handlers{
 		OrganizationMediaTasks: organizationMediaTasks,
 		Speech:                 speech,

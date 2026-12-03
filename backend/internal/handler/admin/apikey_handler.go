@@ -13,10 +13,11 @@ import (
 
 // AdminAPIKeyHandler handles admin API key management
 type AdminAPIKeyHandler struct {
-	mediaQuota    service.OrganizationMediaQuotaRepository
-	voiceSlots    voiceassets.SlotManager
-	adminService  service.AdminService
-	apiKeyService *service.APIKeyService
+	mediaQuota     service.OrganizationMediaQuotaRepository
+	voiceSlots     voiceassets.SlotManager
+	voiceInventory voiceassets.InventoryManager
+	adminService   service.AdminService
+	apiKeyService  *service.APIKeyService
 }
 
 func (h *AdminAPIKeyHandler) SetVoiceSlotManager(manager voiceassets.SlotManager) {
