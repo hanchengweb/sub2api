@@ -151,6 +151,11 @@ func (r *usageLogRepository) Create(ctx context.Context, log *service.UsageLog) 
 	if log == nil {
 		return false, nil
 	}
+	// Fail with the key in the message instead of letting the database reject the row (and a
+	// shared batch statement) with an error that names neither the key nor its size.
+	if err := service.CheckUsageLogRequestID(strings.TrimSpace(log.RequestID)); err != nil {
+		return false, err
+	}
 
 	if tx := dbent.TxFromContext(ctx); tx != nil {
 		return r.createSingle(ctx, tx.Client(), log)
@@ -166,6 +171,9 @@ func (r *usageLogRepository) Create(ctx context.Context, log *service.UsageLog) 
 func (r *usageLogRepository) CreateBestEffort(ctx context.Context, log *service.UsageLog) error {
 	if log == nil {
 		return nil
+	}
+	if err := service.CheckUsageLogRequestID(strings.TrimSpace(log.RequestID)); err != nil {
+		return err
 	}
 
 	if tx := dbent.TxFromContext(ctx); tx != nil {
@@ -605,7 +613,7 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 		for _, group := range groupOrder {
 			singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
 			if singleErr != nil {
-				logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: %v", singleErr)
+				logger.LegacyPrintf("repository.usage_log", "best-effort single fallback insert failed: request_id=%q bytes=%d: %v", group.prepared.requestID, len(group.prepared.requestID), singleErr)
 			} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
 				r.bestEffortRecent.SetDefault(group.key, struct{}{})
 			}
