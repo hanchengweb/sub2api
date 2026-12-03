@@ -133,13 +133,20 @@ func TestProviderErrorAfterAudioOrTerminalStaysIndeterminate(t *testing.T) {
 }
 
 func TestParseSpeechSSEErrorsBeforeAudio(t *testing.T) {
-	for code, want := range map[string]string{"45000000": "media_provider_unauthorized", "40402003": "media_provider_rejected", "55000000": "speech_provider_rejected", "1": "speech_provider_rejected"} {
+	for code, want := range map[string]string{"45000000": "media_provider_unauthorized", "40402003": "media_provider_rejected", "55000000": "speech_provider_rejected", "40000000": "speech_provider_rejected"} {
 		out := ParseSpeechSSE(strings.NewReader("data: {\"code\":" + code + ",\"message\":\"nope\"}\n"))
 		if out.Status != "failed" || out.ErrorCode != want || out.SettlementUnits == nil || *out.SettlementUnits != 0 {
 			t.Fatalf("%s: %+v", code, out)
 		}
 		if out.ProviderError == nil || out.ProviderError.Code != code || out.ProviderError.Message != "nope" {
 			t.Fatalf("%s: %+v", code, out.ProviderError)
+		}
+	}
+	// A code below the error ranges is a protocol event, not a refusal.
+	for _, code := range []string{"1", "20000001", "39999999"} {
+		out := ParseSpeechSSE(strings.NewReader("data: {\"code\":" + code + ",\"message\":\"info\"}\n"))
+		if out.Status != "indeterminate" || out.SettlementUnits != nil || out.ErrorCode != "speech_provider_failed" || out.ProviderError == nil || out.ProviderError.Code != code {
+			t.Fatalf("%s: %+v", code, out)
 		}
 	}
 	// A message of any other JSON type must not turn an explicit error into an invalid stream.
@@ -228,5 +235,27 @@ func TestReconcilerReportsByDefaultAndUsesTwentyFourHours(t *testing.T) {
 	}
 	if stop := (&Reconciler{}).Start(); stop == nil {
 		t.Fatal("stop func required")
+	}
+}
+
+func TestPollingAnUnresolvedTaskKeepsItsCodeAndClock(t *testing.T) {
+	store, quota := &imageTaskStore{}, &settleQuota{}
+	owner := Owner{UserID: 1, APIKeyID: 2, GroupID: 3}
+	touched := time.Now().UTC().Add(-48 * time.Hour)
+	store.task = &Task{ID: "media_unresolved", Owner: owner, Kind: Audio, Model: SpeechModel, Status: "indeterminate", Error: &TaskError{Code: "speech_provider_failed"}, ProviderError: &ProviderError{Code: "55000001"}, CreatedAt: touched, UpdatedAt: touched, LeaseUntil: touched.Add(150 * time.Second), Usage: Usage{Quantity: 2}}
+	engine := NewEngine(store, quota, audioRoutes{}, &OfficialSupplier{})
+	for range 3 {
+		task, err := engine.Get(context.Background(), owner, Audio, "media_unresolved")
+		if err != nil || task.Status != "indeterminate" || task.Error.Code != "speech_provider_failed" {
+			t.Fatalf("%+v %v", task, err)
+		}
+	}
+	if !store.task.UpdatedAt.Equal(touched) || store.task.Error.Code != "speech_provider_failed" || len(quota.settled()) != 0 {
+		t.Fatalf("polling rewrote an unresolved task: %+v", store.task)
+	}
+	// A task still marked running past its lease does become unresolved, once.
+	store.task.Status, store.task.Error = "running", nil
+	if task, err := engine.Get(context.Background(), owner, Audio, "media_unresolved"); err != nil || task.Status != "indeterminate" || task.Error.Code != "media_submit_indeterminate" {
+		t.Fatalf("%+v %v", task, err)
 	}
 }

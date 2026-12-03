@@ -38,7 +38,11 @@ func withProviderError(o Outcome, code, message string) Outcome {
 	return o
 }
 
-const providerMessageLimit = 160
+const (
+	providerMessageLimit = 160
+	// Supplier codes from here up are errors; below are protocol events.
+	providerErrorCodeFloor = 40000000
+)
 
 // SanitizeProviderMessage keeps a short diagnostic line from a supplier error.
 // Anything that could be a credential, speaker or request identifier (a long token
@@ -278,11 +282,12 @@ func ParseSpeechSSE(reader io.Reader) Outcome {
 			}
 			return withProviderError(uncertain("speech_provider_failed"), "40402003", providerMessage(event.Message))
 		default:
-			// An explicit provider error before any audio is a definite failure: no
-			// output exists, so the task settles zero and releases its reservation.
-			// After audio or a terminal event the outcome is still unknown.
+			// An explicit provider error (the 4xxxxxxx client and 5xxxxxxx server
+			// ranges) before any audio is a definite failure: no output exists, so
+			// the task settles zero and releases its reservation. Any other code,
+			// or any error after audio or a terminal event, is still unknown.
 			code := strconv.Itoa(*event.Code)
-			if len(audio) == 0 && !terminal {
+			if *event.Code >= providerErrorCodeFloor && len(audio) == 0 && !terminal {
 				return withProviderError(rejected("speech_provider_rejected"), code, providerMessage(event.Message))
 			}
 			return withProviderError(uncertain("speech_provider_failed"), code, providerMessage(event.Message))

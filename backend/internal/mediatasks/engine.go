@@ -200,7 +200,9 @@ func (e *Engine) Get(ctx context.Context, o Owner, kind, id string) (*Task, erro
 		}
 		return t.Public(), nil
 	}
-	if time.Now().After(t.LeaseUntil) {
+	// An already unresolved task is left as it is: rewriting it would replace its
+	// error code and restart the clock the reconciliation measures from.
+	if t.Status != "indeterminate" && time.Now().After(t.LeaseUntil) {
 		t.Status = "indeterminate"
 		t.Error = &TaskError{Code: "media_submit_indeterminate", Message: "任务结果待核对，请勿重新提交。"}
 		t.UpdatedAt = time.Now().UTC()
