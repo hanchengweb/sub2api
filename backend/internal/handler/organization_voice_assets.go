@@ -46,8 +46,10 @@ func (r mediaTaskRoutes) CloneSlots(ctx context.Context, o mediatasks.Owner) ([]
 }
 func voiceAssetError(c *gin.Context, e error) {
 	switch {
+	case errors.Is(e, voiceassets.ErrCloneDisabled):
+		c.AbortWithStatusJSON(409, gin.H{"error": gin.H{"code": "voice_clone_disabled", "message": "当前组织未开通声音克隆，请联系管理员开通。"}})
 	case errors.Is(e, voiceassets.ErrNoSlot):
-		c.AbortWithStatusJSON(409, gin.H{"error": gin.H{"code": "voice_clone_slot_unavailable", "message": "暂无已配置的克隆音色名额，请联系管理员。"}})
+		c.AbortWithStatusJSON(409, gin.H{"error": gin.H{"code": "voice_clone_slot_unavailable", "message": "克隆音色位已满或已用完，请联系管理员增配。"}})
 	case errors.Is(e, voiceassets.ErrConsent):
 		c.AbortWithStatusJSON(400, gin.H{"error": gin.H{"code": "voice_clone_consent_required", "message": "请确认录音属于本人或已获得授权。"}})
 	default:
@@ -95,14 +97,24 @@ func (h *OrganizationMediaTaskHandler) cloneAvailability(ctx context.Context, o 
 	if !voiceassets.DecoderAvailable() {
 		return gin.H{"available": false, "reason": "voice_clone_decoder_unavailable"}
 	}
-	free, e := h.voices.Cloning(ctx, o)
+	state, e := h.voices.Cloning(ctx, o)
 	if e != nil {
 		return gin.H{"available": false, "reason": "media_route_unavailable"}
 	}
-	if !free {
+	return cloneStateAvailability(state)
+}
+
+// cloneStateAvailability tells "not enabled" from "enabled but full": they need
+// different fixes, so clients must be able to show different messages.
+func cloneStateAvailability(state voiceassets.CloneState) gin.H {
+	switch state {
+	case voiceassets.CloneAvailable:
+		return gin.H{"available": true}
+	case voiceassets.CloneDisabled:
+		return gin.H{"available": false, "reason": "voice_clone_disabled"}
+	default:
 		return gin.H{"available": false, "reason": "voice_clone_slot_unavailable"}
 	}
-	return gin.H{"available": true}
 }
 func (h *OrganizationMediaTaskHandler) VoiceAssetsList(c *gin.Context) {
 	o, ok := h.voiceAssetOwner(c)

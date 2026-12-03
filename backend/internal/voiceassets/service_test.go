@@ -139,15 +139,15 @@ func (s *memoryStore) UpdateTraining(_ context.Context, a *Asset) error {
 	s.values[a.ID] = stored
 	return nil
 }
-func (s *memoryStore) HasFreeSlot(_ context.Context, _ mediatasks.Owner, slots []Slot) (bool, error) {
+func (s *memoryStore) CloneState(_ context.Context, _ mediatasks.Owner, slots []Slot) (CloneState, error) {
 	s.Lock()
 	defer s.Unlock()
 	for _, slot := range slots {
 		if !s.used[slot] && !s.retired[slot] {
-			return true, nil
+			return CloneAvailable, nil
 		}
 	}
-	return false, nil
+	return CloneSlotUnavailable, nil
 }
 
 type fixtureRoutes struct {
@@ -414,14 +414,14 @@ func TestDeletedCloneReleasesSpeakerForRetraining(t *testing.T) {
 	ctx := context.Background()
 	first := readyClone(t, s, o)
 	require.True(t, first.CanSynthesize)
-	free, e := s.Cloning(ctx, o)
+	state, e := s.Cloning(ctx, o)
 	require.NoError(t, e)
-	require.False(t, free)
+	require.Equal(t, CloneSlotUnavailable, state)
 
 	require.NoError(t, s.Delete(ctx, o, first.ID))
-	free, e = s.Cloning(ctx, o)
+	state, e = s.Cloning(ctx, o)
 	require.NoError(t, e)
-	require.True(t, free)
+	require.Equal(t, CloneAvailable, state)
 
 	// Another member of the same organization reuses the released speaker.
 	other := o
@@ -473,9 +473,9 @@ func TestUnusableSpeakersAreRetired(t *testing.T) {
 			require.Equal(t, "failed", a.Status)
 			require.Equal(t, 1, sup.trains)
 			require.NoError(t, s.Delete(ctx, o, a.ID))
-			free, e := s.Cloning(ctx, o)
+			state, e := s.Cloning(ctx, o)
 			require.NoError(t, e)
-			require.False(t, free)
+			require.Equal(t, CloneSlotUnavailable, state)
 			_, e = s.Clone(ctx, o, uuid.NewString(), "声音", "wav", "", wavSample(), true)
 			require.ErrorIs(t, e, ErrNoSlot)
 		})
@@ -501,7 +501,7 @@ func TestDeletingCloneDuringTrainingKeepsSpeaker(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, "indeterminate", a.Status)
 	require.NoError(t, s.Delete(context.Background(), o, a.ID))
-	free, e := s.Cloning(context.Background(), o)
+	state, e := s.Cloning(context.Background(), o)
 	require.NoError(t, e)
-	require.False(t, free)
+	require.Equal(t, CloneSlotUnavailable, state)
 }

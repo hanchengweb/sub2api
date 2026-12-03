@@ -23,7 +23,7 @@ func voiceSlotTestDB(t *testing.T, migrate bool) (*sql.DB, voiceassets.Store, vo
 	require.NoError(t, err)
 	files := []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql"}
 	if migrate {
-		files = append(files, "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql")
+		files = append(files, "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql")
 	}
 	for _, file := range files {
 		raw, e := os.ReadFile("../../migrations/" + file)
@@ -35,8 +35,32 @@ func voiceSlotTestDB(t *testing.T, migrate bool) (*sql.DB, voiceassets.Store, vo
 	_, err = db.Exec(`CREATE TABLE accounts(id BIGINT PRIMARY KEY,extra JSONB NOT NULL,status TEXT NOT NULL DEFAULT 'active',deleted_at TIMESTAMPTZ);
         INSERT INTO accounts(id,extra) VALUES(7,'{"voice_clone_speaker_ids":["S_a","S_b","S_c"]}')`)
 	require.NoError(t, err)
+	if migrate {
+		// 256 gave the fixture organizations a starting policy. Organizations created
+		// afterwards have none, which is the state most tests exercise.
+		_, err = db.Exec(`DELETE FROM organization_voice_slot_policies`)
+		require.NoError(t, err)
+		// The three fixture speakers are unreserved inventory the supplier confirmed.
+		for _, slot := range voiceInventory() {
+			_, err = db.Exec(`INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,remaining_trainings,last_synced_at) VALUES($1,$2,15,NOW())`, slot.AccountID, slot.SpeakerID)
+			require.NoError(t, err)
+		}
+	}
 	store := NewOrganizationVoiceAssetRepository(db)
 	return db, store, store.(voiceassets.SlotAdministration)
+}
+
+// voiceReserve gives an organization an allowance and reserves verified speakers.
+func voiceReserve(t *testing.T, db *sql.DB, user, total int64, speakers ...string) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO organization_voice_slot_policies(user_id,managed,total_slots,version) VALUES($1,TRUE,$2,1)
+        ON CONFLICT(user_id) DO UPDATE SET total_slots=EXCLUDED.total_slots`, user, total)
+	require.NoError(t, err)
+	for _, speaker := range speakers {
+		_, err = db.Exec(`INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,allocated_user_id,remaining_trainings,last_synced_at) VALUES(7,$1,$2,15,NOW())
+            ON CONFLICT(account_id,speaker_id) DO UPDATE SET allocated_user_id=EXCLUDED.allocated_user_id,remaining_trainings=15,last_synced_at=NOW()`, speaker, user)
+		require.NoError(t, err)
+	}
 }
 func voiceInventory() []voiceassets.Slot {
 	return []voiceassets.Slot{{AccountID: 7, SpeakerID: "S_a"}, {AccountID: 7, SpeakerID: "S_b"}, {AccountID: 7, SpeakerID: "S_c"}}
@@ -57,10 +81,10 @@ func TestVoiceSlotManagementGetIsReadOnlyAndReceiptsReplay(t *testing.T) {
 	require.False(t, before.Managed)
 	require.Zero(t, before.Total)
 	require.EqualValues(t, 3, before.Allocatable)
-	for _, table := range []string{"organization_voice_speaker_slots", "organization_voice_slot_policies", "organization_voice_slot_changes"} {
+	for table, want := range map[string]int{"organization_voice_speaker_slots": 3, "organization_voice_slot_policies": 0, "organization_voice_slot_changes": 0} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM `+table).Scan(&n))
-		require.Zero(t, n)
+		require.Equal(t, want, n, table)
 	}
 	change := voiceChange(1, 0, 2)
 	first, err := manager.SetSlots(ctx, 1, slots, change, 9)
@@ -136,13 +160,11 @@ func TestVoiceSlotManagedClaimsAcrossActorsAndSoftDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, summary.Used)
 	require.Zero(t, summary.Available)
-	free, err := store.HasFreeSlot(ctx, claimed[0].Owner, slots)
+	state, err := store.CloneState(ctx, claimed[0].Owner, slots)
 	require.NoError(t, err)
-	require.False(t, free, "catalog cannot see the unreserved shared third slot")
-	legacy, created, err := store.ClaimClone(ctx, voiceClaim(2), slots)
-	require.NoError(t, err)
-	require.True(t, created)
-	require.Equal(t, "S_c", legacy.SpeakerID)
+	require.Equal(t, voiceassets.CloneSlotUnavailable, state, "catalog cannot see the unreserved third slot")
+	_, _, err = store.ClaimClone(ctx, voiceClaim(2), slots)
+	require.ErrorIs(t, err, voiceassets.ErrCloneDisabled, "an organization without an allowance cannot take the unreserved speaker")
 	require.NoError(t, store.Delete(ctx, claimed[0].Owner, claimed[0].ID))
 	summary, err = manager.SlotSummary(ctx, 1, slots)
 	require.NoError(t, err)
@@ -159,7 +181,7 @@ func TestVoiceSlotManagedClaimsAcrossActorsAndSoftDeletion(t *testing.T) {
 	require.ErrorIs(t, err, mediatasks.ErrNotFound)
 }
 
-func TestVoiceSlotConcurrentAllocationAndLegacyCannotBorrowReservation(t *testing.T) {
+func TestVoiceSlotConcurrentAllocationAndUnreservedOrganizationCannotBorrow(t *testing.T) {
 	db, store, manager := voiceSlotTestDB(t, true)
 	ctx := context.Background()
 	slots := voiceInventory()
@@ -183,15 +205,13 @@ func TestVoiceSlotConcurrentAllocationAndLegacyCannotBorrowReservation(t *testin
 	wg.Wait()
 	require.EqualValues(t, 1, successes.Load())
 	loser := int64(3) - winner.Load()
-	first, created, err := store.ClaimClone(ctx, voiceClaim(loser), slots)
-	require.NoError(t, err)
-	require.True(t, created)
-	require.Equal(t, "S_c", first.SpeakerID)
-	_, _, err = store.ClaimClone(ctx, voiceClaim(loser), slots)
-	require.ErrorIs(t, err, voiceassets.ErrNoSlot)
+	for range 2 {
+		_, _, err := store.ClaimClone(ctx, voiceClaim(loser), slots)
+		require.ErrorIs(t, err, voiceassets.ErrCloneDisabled, "the loser cannot take the unreserved speaker")
+	}
 	var allocated int64
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM organization_voice_speaker_slots WHERE allocated_user_id IS NOT NULL`).Scan(&allocated))
-	require.EqualValues(t, 3, allocated)
+	require.EqualValues(t, 2, allocated)
 	change := voiceChange(winner.Load(), 1, 2)
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -219,11 +239,13 @@ func TestVoiceSlotReductionReleasesOnlyUnusedAndZeroBlocksSharedPool(t *testing.
 	require.NoError(t, err)
 	require.Zero(t, value.Total)
 	require.EqualValues(t, 3, value.Allocatable)
-	free, err := store.HasFreeSlot(ctx, mediatasks.Owner{UserID: 1}, slots)
+	state, err := store.CloneState(ctx, mediatasks.Owner{UserID: 1}, slots)
 	require.NoError(t, err)
-	require.False(t, free)
+	require.Equal(t, voiceassets.CloneDisabled, state)
 	_, _, err = store.ClaimClone(ctx, voiceClaim(1), slots)
-	require.ErrorIs(t, err, voiceassets.ErrNoSlot)
+	require.ErrorIs(t, err, voiceassets.ErrCloneDisabled, "a zero allowance blocks cloning even with inventory free")
+	_, err = manager.SetSlots(ctx, 2, slots, voiceChange(2, 0, 1), 9)
+	require.NoError(t, err)
 	_, created, err := store.ClaimClone(ctx, voiceClaim(2), slots)
 	require.NoError(t, err)
 	require.True(t, created)
@@ -297,6 +319,9 @@ func TestVoiceSlotMigrationReturnsManagedDeletedClaimsOnly(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM organization_voice_speaker_slots WHERE asset_id IS NOT NULL`).Scan(&held))
 	require.Equal(t, 3, held)
 	applyVoiceMigration(t, db, "253_organization_voice_slot_release.sql")
+	// The released speaker counts as available once the supplier confirmed it.
+	_, err = db.Exec(`UPDATE organization_voice_speaker_slots SET remaining_trainings=14 WHERE speaker_id='S_a'`)
+	require.NoError(t, err)
 	after, err := manager.SlotSummary(context.Background(), 1, voiceInventory())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, after.Used, "only the finished deleted clone is returned")
@@ -317,7 +342,8 @@ func TestVoiceSlotDeleteReturnsFinishedCloneAndRetiresDeadSpeakers(t *testing.T)
 	require.False(t, first.Recycled)
 	second, _, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 	require.NoError(t, err)
-	first.Status = "ready"
+	trained := 14
+	first.Status, first.Remaining = "ready", &trained
 	require.NoError(t, store.UpdateTraining(ctx, first))
 
 	require.NoError(t, store.Delete(ctx, first.Owner, first.ID))
@@ -325,11 +351,11 @@ func TestVoiceSlotDeleteReturnsFinishedCloneAndRetiresDeadSpeakers(t *testing.T)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, summary.Used)
 	require.EqualValues(t, 1, summary.Available)
-	free, err := store.HasFreeSlot(ctx, first.Owner, slots)
+	state, err := store.CloneState(ctx, first.Owner, slots)
 	require.NoError(t, err)
-	require.True(t, free)
+	require.Equal(t, voiceassets.CloneAvailable, state)
 	_, _, err = store.ClaimClone(ctx, voiceClaim(2), slots)
-	require.NoError(t, err, "legacy organization takes the unreserved shared speaker")
+	require.ErrorIs(t, err, voiceassets.ErrCloneDisabled, "another organization cannot take the released speaker or the unreserved one")
 	again, created, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 	require.NoError(t, err)
 	require.True(t, created)
@@ -354,16 +380,26 @@ func TestVoiceSlotDeleteReturnsFinishedCloneAndRetiresDeadSpeakers(t *testing.T)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, summary.Used)
 
-	// A retired speaker is neither offered nor counted as allocatable.
-	again.Status, again.RetireSlot = "failed", true
+	// A retired speaker is neither offered nor counted as allocatable, and stays
+	// on record with its organization.
+	again.Status, again.RetireSlot, again.RetireReason = "failed", true, voiceassets.RetireExternal
 	again.Error = &mediatasks.TaskError{Code: "voice_clone_slot_not_verified_empty"}
 	require.NoError(t, store.UpdateTraining(ctx, again))
 	require.NoError(t, store.Delete(ctx, again.Owner, again.ID))
-	free, err = store.HasFreeSlot(ctx, again.Owner, slots)
+	state, err = store.CloneState(ctx, again.Owner, slots)
 	require.NoError(t, err)
-	require.False(t, free)
+	require.Equal(t, voiceassets.CloneSlotUnavailable, state, "enabled, but nothing usable is left")
 	_, _, err = store.ClaimClone(ctx, voiceClaim(1), slots)
 	require.ErrorIs(t, err, voiceassets.ErrNoSlot)
+	var owner int64
+	var reason string
+	require.NoError(t, db.QueryRow(`SELECT allocated_user_id,retired_reason FROM organization_voice_speaker_slots WHERE speaker_id=$1`, again.SpeakerID).Scan(&owner, &reason))
+	require.EqualValues(t, 1, owner)
+	require.Equal(t, voiceassets.RetireExternal, reason)
+	// The unreserved third speaker is the only thing that can replace it; once
+	// another organization has it, the dead speaker cannot fill a reservation.
+	_, err = manager.SetSlots(ctx, 2, slots, voiceChange(2, 0, 1), 9)
+	require.NoError(t, err)
 	_, err = manager.SetSlots(ctx, 1, slots, voiceChange(1, 1, 2), 9)
 	require.ErrorIs(t, err, voiceassets.ErrSlotInventory, "a dead speaker cannot fill a reservation")
 }
@@ -378,6 +414,8 @@ func TestVoiceSlotInventoryRechecksOnlyConfiguredSupplierSlots(t *testing.T) {
 	_, err = manager.SetSlots(ctx, 1, candidate, voiceChange(1, 0, 1), 9)
 	require.ErrorIs(t, err, voiceassets.ErrSlotInventory)
 	_, err = db.Exec(`UPDATE accounts SET extra='{"voice_clone_speaker_ids_by_user":{"1":["S_private1"],"2":["S_private2"]}}'`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,remaining_trainings) VALUES(7,'S_private1',15),(7,'S_private2',15)`)
 	require.NoError(t, err)
 	scoped := []voiceassets.Slot{{AccountID: 7, SpeakerID: "S_private1"}, {AccountID: 7, SpeakerID: "S_private2"}}
 	value, err = manager.SlotSummary(ctx, 1, scoped)

@@ -66,18 +66,29 @@ func voiceSlotSummary(ctx context.Context, tx *sql.Tx, userID int64, slots []voi
 	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM organization_voice_speaker_slots s JOIN organization_voice_assets a ON a.id=s.asset_id WHERE a.user_id=$1`, userID).Scan(&value.Used); err != nil {
 		return nil, err
 	}
-	if !value.Managed {
-		value.Total = value.Used
-	}
-	if value.Total < value.Used {
+	// Without a policy the allowance is zero: cloning is disabled, not unlimited.
+	if value.Managed && value.Total < value.Used {
 		return nil, mediatasks.ErrUnavailable
 	}
-	value.Available = value.Total - value.Used
+	// Reserved speakers by health. Only a free speaker with supplier trainings
+	// left can start a clone, so only that counts as available, however large the
+	// allowance is. A speaker never reconciled (NULL trainings) counts nowhere.
+	err = tx.QueryRowContext(ctx, `SELECT
+        COUNT(*) FILTER (WHERE asset_id IS NULL AND `+usableVoiceSlot+`),
+        COUNT(*) FILTER (WHERE retired_at IS NULL AND remaining_trainings=0),
+        COUNT(*) FILTER (WHERE retired_at IS NOT NULL),
+        COALESCE(SUM(remaining_trainings) FILTER (WHERE retired_at IS NULL),0)
+        FROM organization_voice_speaker_slots WHERE allocated_user_id=$1`, userID).Scan(&value.Available, &value.Exhausted, &value.Retired, &value.RemainingTrainings)
+	if err != nil {
+		return nil, err
+	}
+	if free := value.Total - value.Used; value.Available > free {
+		value.Available = max(free, 0)
+	}
 	err = tx.QueryRowContext(ctx, `
         SELECT COUNT(*) FROM jsonb_to_recordset($1::jsonb) AS c(account_id BIGINT,speaker_id TEXT)
-        LEFT JOIN organization_voice_speaker_slots s USING(account_id,speaker_id)
-        WHERE s.asset_id IS NULL AND s.allocated_user_id IS NULL
-        AND s.retired_at IS NULL AND COALESCE(s.remaining_trainings,1)>0`, voiceSlotsJSON(slots)).Scan(&value.Allocatable)
+        JOIN organization_voice_speaker_slots s USING(account_id,speaker_id)
+        WHERE s.asset_id IS NULL AND s.allocated_user_id IS NULL AND s.`+usableVoiceSlot, voiceSlotsJSON(slots)).Scan(&value.Allocatable)
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +128,9 @@ type lockedVoiceSlot struct {
 	Owner   int64
 	// Dead speakers can never be trained again and are not handed out.
 	Dead bool
+	// Verified speakers have supplier trainings known to be left. Only verified
+	// inventory leaves the public pool; a reservation made earlier is kept.
+	Verified bool
 }
 
 func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID int64, slots []voiceassets.Slot, change voiceassets.SlotChange, actorID int64) (*voiceassets.SlotSummary, error) {
@@ -206,9 +220,10 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 		var slot lockedVoiceSlot
 		slot.Slot = pair
 		err = tx.QueryRowContext(ctx, `SELECT s.asset_id IS NOT NULL,COALESCE(s.allocated_user_id,a.user_id,0),
-            s.retired_at IS NOT NULL OR COALESCE(s.remaining_trainings,1)=0
+            s.retired_at IS NOT NULL OR COALESCE(s.remaining_trainings,-1)=0,
+            s.retired_at IS NULL AND COALESCE(s.remaining_trainings,0)>0
             FROM organization_voice_speaker_slots s LEFT JOIN organization_voice_assets a ON a.id=s.asset_id
-            WHERE s.account_id=$1 AND s.speaker_id=$2 FOR UPDATE OF s`, pair.AccountID, pair.SpeakerID).Scan(&slot.Claimed, &slot.Owner, &slot.Dead)
+            WHERE s.account_id=$1 AND s.speaker_id=$2 FOR UPDATE OF s`, pair.AccountID, pair.SpeakerID).Scan(&slot.Claimed, &slot.Owner, &slot.Dead, &slot.Verified)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +250,7 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 		}
 	}
 	for _, slot := range locked {
-		if int64(len(keep)) < change.Total && slot.Owner == 0 && !slot.Claimed && !slot.Dead && eligible[slot.Slot] {
+		if int64(len(keep)) < change.Total && slot.Owner == 0 && !slot.Claimed && slot.Verified && eligible[slot.Slot] {
 			keep[slot.Slot] = true
 		}
 	}
@@ -245,7 +260,8 @@ func (r *organizationVoiceAssetRepository) SetSlots(ctx context.Context, userID 
 	for _, slot := range locked {
 		if keep[slot.Slot] {
 			_, err = tx.ExecContext(ctx, `UPDATE organization_voice_speaker_slots SET allocated_user_id=$3 WHERE account_id=$1 AND speaker_id=$2`, slot.AccountID, slot.SpeakerID, userID)
-		} else if slot.Owner == userID && !slot.Claimed {
+		} else if slot.Owner == userID && !slot.Claimed && !slot.Dead {
+			// A retired speaker stays on record with its organization.
 			_, err = tx.ExecContext(ctx, `UPDATE organization_voice_speaker_slots SET allocated_user_id=NULL WHERE account_id=$1 AND speaker_id=$2 AND asset_id IS NULL`, slot.AccountID, slot.SpeakerID)
 		}
 		if err != nil {

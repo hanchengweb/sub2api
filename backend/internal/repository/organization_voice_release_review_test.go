@@ -21,6 +21,7 @@ func TestVoiceSlotConcurrentDeleteReleasesOnce(t *testing.T) {
 	db, store, _ := voiceSlotTestDB(t, true)
 	ctx := context.Background()
 	slots := voiceInventory()[:1]
+	voiceReserve(t, db, 1, 1, "S_a")
 	a, _, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 	require.NoError(t, err)
 	a.Status = "ready"
@@ -40,7 +41,8 @@ func TestVoiceSlotConcurrentDeleteReleasesOnce(t *testing.T) {
 		})
 		wg.Go(func() {
 			<-start
-			_, created, err := store.ClaimClone(ctx, voiceClaim(2), slots)
+			// Another member of the same organization, which keeps the reservation.
+			_, created, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 			if err == nil && created {
 				claimed.Add(1)
 			} else if !errors.Is(err, voiceassets.ErrNoSlot) {
@@ -51,16 +53,16 @@ func TestVoiceSlotConcurrentDeleteReleasesOnce(t *testing.T) {
 	close(start)
 	wg.Wait()
 	if claimed.Load() == 0 {
-		_, created, err := store.ClaimClone(ctx, voiceClaim(2), slots)
+		_, created, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 		require.NoError(t, err)
 		require.True(t, created)
 		claimed.Add(1)
 	}
 	require.EqualValues(t, 1, deleted.Load())
 	require.EqualValues(t, 1, claimed.Load())
-	var owner int64
-	require.NoError(t, db.QueryRow(`SELECT a.user_id FROM organization_voice_speaker_slots s JOIN organization_voice_assets a ON a.id=s.asset_id WHERE s.speaker_id='S_a'`).Scan(&owner))
-	require.EqualValues(t, 2, owner, "late deletes cannot release the new owner's speaker")
+	var holder string
+	require.NoError(t, db.QueryRow(`SELECT a.id::text FROM organization_voice_speaker_slots s JOIN organization_voice_assets a ON a.id=s.asset_id WHERE s.speaker_id='S_a'`).Scan(&holder))
+	require.NotEqual(t, a.ID, holder, "late deletes cannot release the new holder's speaker")
 }
 
 func TestVoiceSlotRollbackStepRestoresOldAccounting(t *testing.T) {
@@ -75,6 +77,8 @@ func TestVoiceSlotRollbackStepRestoresOldAccounting(t *testing.T) {
 	require.NoError(t, store.UpdateTraining(ctx, first))
 	require.NoError(t, store.Delete(ctx, first.Owner, first.ID))
 	_, _, err = store.ClaimClone(ctx, voiceClaim(1), slots)
+	require.NoError(t, err)
+	_, err = manager.SetSlots(ctx, 2, slots, voiceChange(2, 0, 1), 9)
 	require.NoError(t, err)
 	retired, _, err := store.ClaimClone(ctx, voiceClaim(2), slots)
 	require.NoError(t, err)
@@ -124,11 +128,16 @@ func TestVoiceSlotRollbackQueryListsBothSidesOfAReassignedSpeaker(t *testing.T) 
 	db, store, manager := voiceSlotTestDB(t, true)
 	ctx := context.Background()
 	slots := voiceInventory()[:1]
+	_, err := manager.SetSlots(ctx, 1, slots, voiceChange(1, 0, 1), 9)
+	require.NoError(t, err)
 	released, _, err := store.ClaimClone(ctx, voiceClaim(1), slots)
 	require.NoError(t, err)
 	released.Status = "ready"
 	require.NoError(t, store.UpdateTraining(ctx, released))
 	require.NoError(t, store.Delete(ctx, released.Owner, released.ID))
+	// The first organization gives its reservation back, and the second takes it.
+	_, err = manager.SetSlots(ctx, 1, slots, voiceChange(1, 1, 0), 9)
+	require.NoError(t, err)
 	_, err = manager.SetSlots(ctx, 2, slots, voiceChange(2, 0, 1), 9)
 	require.NoError(t, err)
 
