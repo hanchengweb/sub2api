@@ -6,7 +6,12 @@ import (
 )
 
 const (
-	maxPersistentRequestIDBytes = 64
+	// maxPersistentRequestIDBytes bounds X-Request-ID and X-Client-Request-ID.
+	// The billing key is "client:" (7 bytes) + this value, and usage_logs.request_id,
+	// media_task_charges.request_id and ops_error_logs.request_id/client_request_id
+	// are VARCHAR(128) (migration 255): 96 + 7 = 103 leaves headroom under 128.
+	// Raising this limit requires widening those columns first.
+	maxPersistentRequestIDBytes = 96
 	maxPersistentUserAgentBytes = 512
 )
 

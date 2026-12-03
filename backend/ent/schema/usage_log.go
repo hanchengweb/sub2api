@@ -35,8 +35,10 @@ func (UsageLog) Fields() []ent.Field {
 		field.Int64("user_id"),
 		field.Int64("api_key_id"),
 		field.Int64("account_id"),
+		// request_id is VARCHAR(128) (migration 255): the billing key "client:<id>" of a
+		// 96-byte X-Client-Request-ID needs 103 bytes.
 		field.String("request_id").
-			MaxLen(64).
+			MaxLen(128).
 			NotEmpty(),
 		field.String("model").
 			MaxLen(100).

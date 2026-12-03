@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"go.uber.org/zap"
 )
 
 func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
@@ -203,17 +204,20 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	// by the caller after recording the usage log.
 }
 
+// resolveUsageBillingRequestID picks the key a request is billed and logged under:
+// client:<X-Client-Request-ID>, else local:<X-Request-ID>, else the upstream response
+// request id, else a generated one. The result is bounded to usage_logs.request_id.
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
 	if ctx != nil {
 		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
+			return boundUsageRequestID("client:" + strings.TrimSpace(clientRequestID))
 		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
-			return "local:" + strings.TrimSpace(requestID)
+			return boundUsageRequestID("local:" + strings.TrimSpace(requestID))
 		}
 	}
 	if requestID := strings.TrimSpace(upstreamRequestID); requestID != "" {
-		return requestID
+		return boundUsageRequestID(requestID)
 	}
 	return "generated:" + generateRequestID()
 }
@@ -533,7 +537,7 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 
 	if writer, ok := repo.(usageLogBestEffortWriter); ok {
 		if err := writer.CreateBestEffort(usageCtx, usageLog); err != nil {
-			logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
+			logUsageLogWriteFailure(logKey, "usage_log.create_failed", usageLog, err)
 			// 计费已在此前完成，日志必须落库：dropped（批处理队列超时）同样走同步兜底，
 			// 否则会出现“已扣费但无 usage_log”的对账缺口（issue #3656）。
 			// 重复写入由 usage_logs 的 ON CONFLICT (request_id, api_key_id) DO NOTHING 防护。
@@ -545,15 +549,27 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 				defer fallbackCancel()
 			}
 			if _, syncErr := repo.Create(fallbackCtx, usageLog); syncErr != nil {
-				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
+				logUsageLogWriteFailure(logKey, "usage_log.sync_fallback_failed", usageLog, syncErr)
 			}
 		}
 		return
 	}
 
 	if _, err := repo.Create(usageCtx, usageLog); err != nil {
-		logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
+		logUsageLogWriteFailure(logKey, "usage_log.create_failed", usageLog, err)
 	}
+}
+
+// logUsageLogWriteFailure reports a usage_logs write that failed. Callers write the log
+// after billing succeeded, so a failure here normally means a charge without a usage_logs
+// row. The record is identified by its request key so the missing row can be found and
+// repaired by hand; the previous message carried only the database error text and no key.
+func logUsageLogWriteFailure(component, event string, usageLog *UsageLog, err error) {
+	fields := append(usageLogRequestIDFields(usageLog),
+		zap.String("component", component),
+		zap.Error(err),
+	)
+	usageFailureLogger().Error(event, fields...)
 }
 
 // recordUsageOpts 内部选项，参数化普通计费与长上下文计费的差异点。
@@ -779,6 +795,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
+		reportUsageBillingFailure(ctx, "service.gateway", requestID, usageLog, billingErr)
 		return billingErr
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")

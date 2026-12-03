@@ -770,7 +770,7 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 	if record.SubscriptionID > 0 {
 		billingType = BillingTypeSubscription
 	}
-	_, _ = s.usageLogRepo.Create(context.Background(), &UsageLog{
+	liveUsageLog := &UsageLog{
 		UserID:           record.UserID,
 		APIKeyID:         record.APIKeyID,
 		AccountID:        record.AccountID,
@@ -788,5 +788,9 @@ func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {
 		InboundEndpoint:  &inboundEndpoint,
 		UpstreamEndpoint: &upstreamEndpoint,
 		CreatedAt:        record.CreatedAt,
-	})
+	}
+	// A live call is not billed per request, but its usage row must not vanish silently.
+	if _, err := s.usageLogRepo.Create(context.Background(), liveUsageLog); err != nil {
+		logUsageLogWriteFailure("service.openai_live", "usage_log.create_failed", liveUsageLog, err)
+	}
 }
