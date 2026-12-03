@@ -20,7 +20,7 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 	db, _ := mediaQuotaTestDB(t)
 	tx, e := db.Begin()
 	require.NoError(t, e)
-	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql"} {
+	for _, file := range []string{"247_organization_audio_model3d.sql", "249_organization_voice_assets.sql", "252_organization_voice_clone_slots.sql", "253_organization_voice_slot_release.sql", "256_voice_clone_default_disabled.sql"} {
 		migration, e := os.ReadFile("../../migrations/" + file)
 		require.NoError(t, e)
 		_, e = tx.Exec(string(migration))
@@ -29,6 +29,8 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 	require.NoError(t, tx.Commit())
 	_, e = db.Exec(`CREATE TABLE accounts(id BIGINT PRIMARY KEY,extra JSONB NOT NULL,status TEXT NOT NULL DEFAULT 'active',deleted_at TIMESTAMPTZ); INSERT INTO accounts(id,extra) VALUES(7,'{"voice_clone_speaker_ids":["S_prepaid"]}')`)
 	require.NoError(t, e)
+	// Only organization 1 has the one speaker; organization 2 has no allowance.
+	voiceReserve(t, db, 1, 1, "S_prepaid")
 	store := NewOrganizationVoiceAssetRepository(db)
 	ctx := context.Background()
 	slot := []voiceassets.Slot{{AccountID: 7, SpeakerID: "S_prepaid"}}
@@ -48,7 +50,7 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 				lock.Lock()
 				winner = a
 				lock.Unlock()
-			} else if !errors.Is(e, voiceassets.ErrNoSlot) {
+			} else if !errors.Is(e, voiceassets.ErrNoSlot) && !(o.UserID == 2 && errors.Is(e, voiceassets.ErrCloneDisabled)) {
 				t.Error(e)
 			}
 		}(i)
@@ -56,6 +58,7 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int32(1), claimed.Load())
 	require.NotNil(t, winner)
+	require.EqualValues(t, 1, winner.Owner.UserID, "only the organization with an allowance can claim")
 	replay, created, e := store.ClaimClone(ctx, winner, slot)
 	require.NoError(t, e)
 	require.False(t, created)
@@ -65,9 +68,9 @@ func TestOrganizationVoiceSlotsAtomicAcrossOwnersAndNeverReused(t *testing.T) {
 	_, e = store.Get(ctx, other, winner.ID)
 	require.ErrorIs(t, e, mediatasks.ErrNotFound)
 	require.NoError(t, store.Delete(ctx, winner.Owner, winner.ID))
-	free, e := store.HasFreeSlot(ctx, winner.Owner, slot)
+	state, e := store.CloneState(ctx, winner.Owner, slot)
 	require.NoError(t, e)
-	require.False(t, free)
+	require.Equal(t, voiceassets.CloneSlotUnavailable, state)
 	_, _, e = store.ClaimClone(ctx, winner, slot)
 	require.ErrorIs(t, e, mediatasks.ErrNotFound)
 }

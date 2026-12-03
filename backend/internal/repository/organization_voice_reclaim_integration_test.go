@@ -54,7 +54,8 @@ func reclaimAsset(t *testing.T, db *sql.DB, user int64, actor, kind, status, spe
 	VALUES($1,$2,$3,4,$4,'synthetic','seed-icl-2.0',$5,7,$6::VARCHAR,CASE WHEN $6::VARCHAR='failed' THEN 'voice_clone_training_failed' ELSE '' END,NOW()-$7::INTEGER*INTERVAL '1 day')`, id, user, actor, kind, speaker, status, days)
 	require.NoError(t, err)
 	if kind == "clone" {
-		_, err = db.Exec(`INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,asset_id,allocated_user_id) VALUES(7,$1,$2,$3)`, speaker, id, user)
+		_, err = db.Exec(`INSERT INTO organization_voice_speaker_slots(account_id,speaker_id,asset_id,allocated_user_id) VALUES(7,$1,$2,$3)
+		ON CONFLICT(account_id,speaker_id) DO UPDATE SET asset_id=EXCLUDED.asset_id,allocated_user_id=EXCLUDED.allocated_user_id`, speaker, id, user)
 		require.NoError(t, err)
 	}
 	return id
@@ -157,7 +158,8 @@ func TestVoiceExpiryReclaimTracksUseAndNeverDeletesInPreview(t *testing.T) {
 	require.ErrorIs(t, r.Store.TouchVoiceUse(ctx, o, old), mediatasks.ErrNotFound)
 	var allocated sql.NullInt64
 	require.NoError(t, db.QueryRow(`SELECT allocated_user_id FROM organization_voice_speaker_slots WHERE speaker_id='S_old' AND asset_id IS NULL`).Scan(&allocated))
-	require.False(t, allocated.Valid, "legacy release returns to the shared pool")
+	require.True(t, allocated.Valid, "a release never returns the speaker to a shared pool")
+	require.EqualValues(t, 1, allocated.Int64)
 	items, err = r.Run(ctx, 1)
 	require.NoError(t, err)
 	require.Empty(t, items)
@@ -210,6 +212,7 @@ func TestVoiceReclaimConcurrencyAndAuditFailureAreAtomic(t *testing.T) {
 
 func TestVoiceExpiryMigrationGivesHistoricalAssetsFullGrace(t *testing.T) {
 	db, store, _ := voiceSlotTestDB(t, true)
+	voiceReserve(t, db, 1, 1, "S_a")
 	a, _, err := store.ClaimClone(context.Background(), voiceClaim(1), voiceInventory())
 	require.NoError(t, err)
 	a.Status = "ready"

@@ -11,8 +11,29 @@ import (
 const MaxSampleBytes = 8 << 20
 
 var (
+	// ErrCloneDisabled means the organization has no clone allowance at all:
+	// no policy row, or a policy with zero slots.
+	ErrCloneDisabled = errors.New("voice_clone_disabled")
+	// ErrNoSlot means cloning is enabled but every slot is held, exhausted or retired.
 	ErrNoSlot  = errors.New("voice_clone_slot_unavailable")
 	ErrConsent = errors.New("voice_clone_consent_required")
+)
+
+// CloneState tells whether an organization may start a clone right now. The two
+// refusals are different problems for an operator: enable cloning, or add slots.
+type CloneState string
+
+const (
+	CloneAvailable       CloneState = "available"
+	CloneDisabled        CloneState = "voice_clone_disabled"
+	CloneSlotUnavailable CloneState = "voice_clone_slot_unavailable"
+)
+
+// Reasons a speaker slot is retired; they are stored in retired_reason.
+const (
+	RetireExhausted = "trainings_exhausted"
+	RetireActivated = "supplier_activated"
+	RetireExternal  = "external_trained"
 )
 
 type Asset struct {
@@ -39,8 +60,9 @@ type Asset struct {
 	// recycled speaker; a later "ready" only counts once that number has dropped.
 	TrainingBaseline *int `json:"-"`
 	// Remaining and RetireSlot carry supplier facts to the slot row on update.
-	Remaining  *int `json:"-"`
-	RetireSlot bool `json:"-"`
+	Remaining    *int   `json:"-"`
+	RetireSlot   bool   `json:"-"`
+	RetireReason string `json:"-"`
 }
 
 func (a *Asset) Public() *Asset {
@@ -64,7 +86,9 @@ type Store interface {
 	Patch(context.Context, mediatasks.Owner, string, *string, *bool) (*Asset, error)
 	Delete(context.Context, mediatasks.Owner, string) error
 	UpdateTraining(context.Context, *Asset) error
-	HasFreeSlot(context.Context, mediatasks.Owner, []Slot) (bool, error)
+	// CloneState reports whether the organization may clone now. Only slots
+	// reserved for the organization count; there is no shared pool to borrow from.
+	CloneState(context.Context, mediatasks.Owner, []Slot) (CloneState, error)
 }
 type Routes interface {
 	Resolve(context.Context, mediatasks.Owner, string, string) (mediatasks.Provider, error)

@@ -26,15 +26,31 @@ var (
 	ErrSlotIdempotency = errors.New("voice_clone_slot_idempotency_conflict")
 )
 
+// SlotSummary counts an organization's reserved speakers. The counts describe
+// different facts and can overlap: a retired speaker that still serves a voice is
+// in both used and retired until that voice is deleted. Total 0 means cloning is
+// disabled for the organization.
 type SlotSummary struct {
-	UserID      int64  `json:"user_id"`
-	Managed     bool   `json:"managed"`
-	Version     int64  `json:"version"`
-	Total       int64  `json:"total_slots"`
-	Used        int64  `json:"used_slots"`
-	Available   int64  `json:"available_slots"`
-	Allocatable int64  `json:"allocatable_slots"`
-	RequestID   string `json:"request_id,omitempty"`
+	UserID  int64 `json:"user_id"`
+	Managed bool  `json:"managed"`
+	Version int64 `json:"version"`
+	// Total is the allowance: the most speakers the organization may hold at once.
+	Total int64 `json:"total_slots"`
+	// Used speakers are held by a clone asset.
+	Used int64 `json:"used_slots"`
+	// Available speakers are healthy and free: reserved, unheld, not retired and
+	// with supplier trainings left. Unverified inventory is not healthy.
+	Available int64 `json:"available_slots"`
+	// Allocatable speakers are healthy, unreserved inventory.
+	Allocatable int64 `json:"allocatable_slots"`
+	// Exhausted speakers have no trainings left but are not retired yet: their
+	// last voice still synthesizes, and the speaker retires when it is deleted.
+	Exhausted int64 `json:"exhausted_slots"`
+	// Retired speakers can never be trained again.
+	Retired int64 `json:"retired_slots"`
+	// RemainingTrainings sums the supplier trainings left on non-retired speakers.
+	RemainingTrainings int64  `json:"total_remaining_trainings"`
+	RequestID          string `json:"request_id,omitempty"`
 }
 
 type SlotChange struct {

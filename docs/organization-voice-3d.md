@@ -126,13 +126,15 @@ The route validates the existing issuer/environment/organization identity and
 never creates an organization. Responses use the regular `{code,message,data}`
 envelope. The data contains `organization_id`, `organization_issuer`,
 `organization_environment`, `user_id`, `managed`, `version`, `total_slots`,
-`used_slots`, `available_slots` and `allocatable_slots`. Counts never expose
-supplier speaker IDs or account credentials.
+`used_slots`, `available_slots`, `allocatable_slots`, `exhausted_slots`,
+`retired_slots` and `total_remaining_trainings`. Counts never expose supplier
+speaker IDs or account credentials. The last three fields were added by migration
+256; a client that does not know them can ignore them.
 
-An unmanaged organization's read returns `managed=false`, `version=0`,
-`total_slots=used_slots` and `available_slots=0`. This read does not initialize a
-policy, reserve inventory or contact a supplier. Existing shared-pool clone
-behavior continues until its first successful explicit PUT.
+An organization without a policy row reads `managed=false`, `version=0`,
+`total_slots=0` and `available_slots=0`: cloning is disabled for it (see
+"Cloning is off by default (migration 256)"). This read does not initialize a
+policy, reserve inventory or contact a supplier.
 
 PUT requires `Idempotency-Key` equal to the canonical lowercase UUID in
 `request_id`, with this JSON body:
@@ -180,10 +182,12 @@ global `(account_id, speaker_id)` order for administration and clone claims.
 ### Releasing deleted clones (migration 253)
 
 Deleting a clone keeps the asset row (request replay, audit) and, once its
-training has settled (`ready` or `failed`), returns the speaker in the same
-transaction: a managed organization keeps the reservation, a legacy one returns
-it to the shared pool. A clone still training or unconfirmed keeps its speaker.
-Migration 253 applies the same rule to historical deletions.
+training has settled (`ready` or `failed`), frees the speaker in the same
+transaction. The speaker stays reserved for the same organization; since
+migration 256 it never returns to a shared pool. A clone still training or
+unconfirmed keeps its speaker. Migration 253 applied the same rule to historical
+deletions (a legacy organization's speakers were returned to the shared pool
+then; 256 no longer offers that pool to anyone).
 
 A prepaid `S_` speaker can be trained 15 times and an activated speaker never
 again; this service never activates speakers. A released speaker carries
@@ -364,9 +368,10 @@ Deletion and audit insertion share the original organization lock and one
 transaction. Speakers are locked in the same global order as slot administration.
 The audit records user/organization, actor, asset, supplier account/speaker,
 `member_disabled` / `member_deleted` / `idle_expired`, and reclamation time; the
-asset ID is unique. Managed reservations remain with their organization; legacy
-ones return to the shared pool under the migration-253 reuse checks. Audit failure
-rolls back both deletion and release. No supplier request runs during reclamation.
+asset ID is unique. Reservations remain with their organization, and a speaker
+with no trainings left retires, exactly as when a member deletes the voice. Audit
+failure rolls back both deletion and release. No supplier request runs during
+reclamation.
 
 Rollout:
 
@@ -404,6 +409,104 @@ ALTER TABLE organization_voice_assets DROP COLUMN last_used_at;
 DELETE FROM schema_migrations WHERE filename = '254_organization_voice_reclaim.sql';
 COMMIT;
 ```
+
+### Cloning is off by default (migration 256)
+
+Cloning needs an explicit allowance. An organization can clone only when it has a
+row in `organization_voice_slot_policies` with `total_slots > 0`, and only on
+speakers reserved for it (`allocated_user_id`). The old fallback that let an
+organization without a policy claim any unreserved speaker from
+`extra.voice_clone_speaker_ids` is gone, so buying more prepaid speakers cannot
+enable cloning for organizations nobody enabled.
+
+A speaker is offered only when it is reserved for the organization, held by no
+asset, not retired, and has `remaining_trainings > 0`. A speaker whose count was
+never confirmed with the supplier has a NULL count and is not offered, not
+claimable and not allocatable. `total_slots` is also a hard cap on held speakers.
+
+Two refusals are reported separately, on `GET /v1/voice-assets/catalog`,
+`GET /v1/voice-assets` (`cloning.reason`) and on `POST /v1/voice-assets/clone`
+(HTTP 409, `error.code`):
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `voice_clone_disabled` | No policy, or `total_slots = 0` | Enable cloning for the organization |
+| `voice_clone_slot_unavailable` | Enabled, but every speaker is held, exhausted or retired | Add speakers |
+
+Deleting a voice (by the member or by reclamation) keeps the speaker reserved for
+the organization and never restores supplier trainings. If the speaker has no
+trainings left (`remaining_trainings = 0`) it is retired now; a speaker found
+activated by the supplier is retired as soon as that is observed. `retired_reason`
+records why: `trainings_exhausted`, `supplier_activated`, `external_trained`,
+`manual_retired` or `legacy_unknown`. The last successful voice on an exhausted
+speaker keeps synthesizing; only training again is refused. A retired speaker stays
+with its organization for the record, and a replacement has to come from verified
+unreserved inventory.
+
+The slot summary counts different facts, and they can overlap (a retired speaker
+that still serves a voice is in both `used_slots` and `retired_slots`):
+
+- `total_slots`: the allowance. `used_slots`: speakers held by an asset.
+- `available_slots`: speakers that can start a clone now. This used to be
+  `total_slots - used_slots`, which overstated it whenever a speaker was retired.
+- `exhausted_slots`: no trainings left but not retired yet (its voice still works).
+- `retired_slots`: speakers that can never be trained again.
+- `total_remaining_trainings`: supplier trainings left across non-retired speakers.
+- `allocatable_slots`: verified, unreserved speakers an administrator can assign.
+
+#### Starting values written by migration 256
+
+Per organization, written once and safe to replay (existing policies are never
+changed):
+
+| Organization | Result |
+|---|---|
+| Already has a policy | Unchanged |
+| No policy, holds speakers | `managed`, `total_slots` = number held, version 1; held speakers are reserved for it |
+| No policy, holds nothing | `total_slots = 0`, version 1 (cloning disabled) |
+
+Organizations created after the migration have no row and read as disabled. The
+migration also adds `retired_reason` and `last_synced_at` to
+`organization_voice_speaker_slots`, retires free speakers that have no trainings
+left, and labels speakers retired earlier (`legacy_unknown`). It contacts no
+supplier and trains nothing.
+
+#### Confirming trainings left with the supplier
+
+`remaining_trainings` is only filled by training or by this read-only command, which
+queries `get_voice` for every speaker named in an eligible account's
+`voice_clone_speaker_ids`, `voice_clone_speaker_ids_by_user`, or already on record.
+It never trains and never spends a training. It prints counts only, never a
+speaker ID or key. It is a dry run unless `--execute` is given:
+
+```sh
+go run ./cmd/voice-slot-reconcile            # report only
+go run ./cmd/voice-slot-reconcile --execute  # record what the supplier confirmed
+```
+
+Only accounts routed to the speech supplier (`media_provider=volcengine_speech`,
+the `openspeech.bytedance.com` base URL, an API key) are queried. A speaker the
+supplier did not answer for is left unverified and the command exits non-zero. The
+recorded count only goes down. An activated speaker is retired; so is a free one
+with nothing left, while a held one keeps its voice until that voice is deleted.
+
+**Release order.** Deploy the CRM change that accepts `total_slots >= used_slots +
+available_slots` first: it is also valid against the current WindHub, and the CRM
+before it answers 503 for any organization whose summary has an exhausted, retired
+or unverified speaker. Then deploy the application and migration, run the command
+with `--execute` against production at that release (production has 7 speakers;
+until then 6 of them have no confirmed count and cannot start a clone), then buy and
+add new speakers, run the command again, and only then raise an organization's
+allowance in the CRM.
+
+#### Rolling back past 256
+
+The migration only adds columns and policy rows; keep them. An older binary reads
+the new policy rows as managed organizations with a zero allowance, so even the old
+code cannot borrow shared speakers for the organizations that existed at the
+migration. Organizations created after the migration have no row, and an older
+binary would again let them claim an unreserved speaker, so keep unreserved
+speakers out of `voice_clone_speaker_ids` while running it.
 
 ## Isolated test runtime and rollback
 

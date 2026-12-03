@@ -3,12 +3,16 @@ package handler
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/mediatasks"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/voiceassets"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -94,14 +98,14 @@ type cloneSlotCaptureStore struct {
 	stop         error
 }
 
-func (s *cloneSlotCaptureStore) HasFreeSlot(_ context.Context, _ mediatasks.Owner, slots []voiceassets.Slot) (bool, error) {
+func (s *cloneSlotCaptureStore) CloneState(_ context.Context, _ mediatasks.Owner, slots []voiceassets.Slot) (voiceassets.CloneState, error) {
 	s.availability = append([]voiceassets.Slot(nil), slots...)
 	for _, slot := range slots {
 		if slot.SpeakerID == "S_private62" {
-			return true, nil
+			return voiceassets.CloneAvailable, nil
 		}
 	}
-	return false, nil
+	return voiceassets.CloneSlotUnavailable, nil
 }
 
 func (s *cloneSlotCaptureStore) ClaimClone(_ context.Context, _ *voiceassets.Asset, slots []voiceassets.Slot) (*voiceassets.Asset, bool, error) {
@@ -132,9 +136,9 @@ func TestCloneAvailabilityAndClaimUseSameUserScopedSlots(t *testing.T) {
 		store := &cloneSlotCaptureStore{stop: errors.New("stop before provider calls")}
 		svc := voiceassets.Service{Routes: routes, Store: store, Decode: func(_ context.Context, b []byte, _ string) ([]byte, error) { return b, nil }}
 		owner := mediatasks.Owner{UserID: userID, APIKeyID: 130, GroupID: 7, ActorID: "11111111-1111-4111-8111-111111111111"}
-		available, err := svc.Cloning(context.Background(), owner)
+		state, err := svc.Cloning(context.Background(), owner)
 		require.NoError(t, err)
-		require.Equal(t, userID == 62, available)
+		require.Equal(t, userID == 62, state == voiceassets.CloneAvailable)
 		_, err = svc.Clone(context.Background(), owner, "33333333-3333-4333-8333-333333333333", "Voice", "wav", "", audio, true)
 		require.ErrorIs(t, err, store.stop)
 		require.Equal(t, store.availability, store.claim)
@@ -142,4 +146,33 @@ func TestCloneAvailabilityAndClaimUseSameUserScopedSlots(t *testing.T) {
 			require.Equal(t, []voiceassets.Slot{{AccountID: 9, SpeakerID: "S_shared"}}, store.claim)
 		}
 	}
+}
+
+func TestCloneRefusalsAreDistinguishedByCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for name, tc := range map[string]struct {
+		err  error
+		code string
+	}{
+		"not enabled":      {voiceassets.ErrCloneDisabled, "voice_clone_disabled"},
+		"enabled but full": {voiceassets.ErrNoSlot, "voice_clone_slot_unavailable"},
+		"wrapped disabled": {fmt.Errorf("claim: %w", voiceassets.ErrCloneDisabled), "voice_clone_disabled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/", nil)
+			voiceAssetError(c, tc.err)
+			require.Equal(t, 409, rec.Code)
+			var body struct {
+				Error struct{ Code, Message string }
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			require.Equal(t, tc.code, body.Error.Code)
+			require.NotEmpty(t, body.Error.Message)
+		})
+	}
+	require.Equal(t, gin.H{"available": true}, cloneStateAvailability(voiceassets.CloneAvailable))
+	require.Equal(t, gin.H{"available": false, "reason": "voice_clone_disabled"}, cloneStateAvailability(voiceassets.CloneDisabled))
+	require.Equal(t, gin.H{"available": false, "reason": "voice_clone_slot_unavailable"}, cloneStateAvailability(voiceassets.CloneSlotUnavailable))
 }

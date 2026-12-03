@@ -16,8 +16,10 @@ type organizationVoiceAssetRepository struct {
 	idleTracking  bool
 }
 
-// usableVoiceSlot excludes speakers the supplier can no longer train.
-const usableVoiceSlot = `retired_at IS NULL AND COALESCE(remaining_trainings,1)>0`
+// usableVoiceSlot admits only speakers whose supplier trainings were verified to
+// be left. A speaker never reconciled with the supplier has NULL remaining
+// trainings and is not offered, so unchecked inventory cannot be spent by guess.
+const usableVoiceSlot = `retired_at IS NULL AND remaining_trainings>0`
 
 func NewOrganizationVoiceAssetRepository(db *sql.DB) voiceassets.Store {
 	return &organizationVoiceAssetRepository{db: db,
@@ -108,9 +110,23 @@ func (r *organizationVoiceAssetRepository) ClaimClone(ctx context.Context, a *vo
 	if e != nil {
 		return nil, false, e
 	}
-	var managed bool
-	if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_voice_slot_policies WHERE user_id=$1 AND managed)`, a.Owner.UserID).Scan(&managed); e != nil {
+	// No policy row, or a policy of zero, means cloning was never enabled. Nothing
+	// is borrowed from a shared pool: only speakers reserved for this organization
+	// can be claimed.
+	var total int64
+	e = tx.QueryRowContext(ctx, `SELECT total_slots FROM organization_voice_slot_policies WHERE user_id=$1`, a.Owner.UserID).Scan(&total)
+	if errors.Is(e, sql.ErrNoRows) || (e == nil && total <= 0) {
+		return nil, false, voiceassets.ErrCloneDisabled
+	}
+	if e != nil {
 		return nil, false, e
+	}
+	var held int64
+	if e = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM organization_voice_speaker_slots s JOIN organization_voice_assets h ON h.id=s.asset_id WHERE h.user_id=$1`, a.Owner.UserID).Scan(&held); e != nil {
+		return nil, false, e
+	}
+	if held >= total {
+		return nil, false, voiceassets.ErrNoSlot
 	}
 	found := false
 	for _, slot := range slots {
@@ -121,9 +137,8 @@ func (r *organizationVoiceAssetRepository) ClaimClone(ctx context.Context, a *vo
 		var speaker string
 		var recycled bool
 		e = tx.QueryRowContext(ctx, `SELECT account_id,speaker_id,released_at IS NOT NULL FROM organization_voice_speaker_slots
-            WHERE account_id=$1 AND speaker_id=$2 AND asset_id IS NULL AND `+usableVoiceSlot+`
-            AND (($4 AND allocated_user_id=$3) OR (NOT $4 AND allocated_user_id IS NULL))
-            FOR UPDATE SKIP LOCKED`, slot.AccountID, slot.SpeakerID, a.Owner.UserID, managed).Scan(&account, &speaker, &recycled)
+            WHERE account_id=$1 AND speaker_id=$2 AND asset_id IS NULL AND allocated_user_id=$3 AND `+usableVoiceSlot+`
+            FOR UPDATE SKIP LOCKED`, slot.AccountID, slot.SpeakerID, a.Owner.UserID).Scan(&account, &speaker, &recycled)
 		if errors.Is(e, sql.ErrNoRows) {
 			continue
 		}
@@ -159,8 +174,9 @@ func (r *organizationVoiceAssetRepository) Patch(ctx context.Context, o mediatas
 }
 
 // Delete keeps the asset row for replay and audit. A clone whose training has
-// finished returns its speaker: a managed organization keeps the reservation, a
-// legacy one returns it to the shared pool. Training still in flight keeps it.
+// finished frees its speaker for the same organization: the reservation is never
+// returned to a shared pool, and the supplier trainings it used are not restored.
+// A speaker with no trainings left retires. Training still in flight keeps it.
 func (r *organizationVoiceAssetRepository) Delete(ctx context.Context, o mediatasks.Owner, id string) error {
 	tx, e := r.db.BeginTx(ctx, nil)
 	if e != nil {
@@ -187,10 +203,14 @@ func deleteVoiceAsset(ctx context.Context, tx *sql.Tx, o mediatasks.Owner, id st
 	}
 	if kind == "clone" && (status == "ready" || status == "failed") {
 		trained := status == "ready" || code == "voice_clone_training_failed" || code == "voice_clone_rejected"
+		// The right side reads the old row: a speaker that already ran out of
+		// trainings retires now, whatever else is recorded about it.
 		_, e = tx.ExecContext(ctx, `UPDATE organization_voice_speaker_slots SET asset_id=NULL,
-            allocated_user_id=CASE WHEN EXISTS(SELECT 1 FROM organization_voice_slot_policies WHERE user_id=$2 AND managed) THEN $2::BIGINT END,
-            released_at=CASE WHEN $3 THEN NOW() ELSE released_at END
-            WHERE asset_id=$1`, id, o.UserID, trained)
+            allocated_user_id=$2::BIGINT,
+            released_at=CASE WHEN $3 THEN NOW() ELSE released_at END,
+            retired_at=CASE WHEN retired_at IS NULL AND remaining_trainings=0 THEN NOW() ELSE retired_at END,
+            retired_reason=CASE WHEN retired_at IS NULL AND remaining_trainings=0 THEN $4 ELSE retired_reason END
+            WHERE asset_id=$1`, id, o.UserID, trained, voiceassets.RetireExhausted)
 		if e != nil {
 			return e
 		}
@@ -224,17 +244,35 @@ func (r *organizationVoiceAssetRepository) UpdateTraining(ctx context.Context, a
 		remaining = *a.Remaining
 	}
 	// Supplier facts belong to the speaker, so record them even after deletion.
+	reason := a.RetireReason
+	if reason == "" {
+		reason = voiceassets.RetireExternal
+	}
 	_, e = r.db.ExecContext(ctx, `UPDATE organization_voice_speaker_slots SET remaining_trainings=COALESCE($2::INTEGER,remaining_trainings),
-        retired_at=CASE WHEN $3 THEN COALESCE(retired_at,NOW()) ELSE retired_at END WHERE asset_id=$1`, a.ID, remaining, a.RetireSlot)
+        retired_reason=CASE WHEN $3 AND retired_at IS NULL THEN $4 ELSE retired_reason END,
+        retired_at=CASE WHEN $3 THEN COALESCE(retired_at,NOW()) ELSE retired_at END WHERE asset_id=$1`, a.ID, remaining, a.RetireSlot, reason)
 	return e
 }
-func (r *organizationVoiceAssetRepository) HasFreeSlot(ctx context.Context, o mediatasks.Owner, slots []voiceassets.Slot) (bool, error) {
+func (r *organizationVoiceAssetRepository) CloneState(ctx context.Context, o mediatasks.Owner, slots []voiceassets.Slot) (voiceassets.CloneState, error) {
+	var total int64
+	err := r.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT total_slots FROM organization_voice_slot_policies WHERE user_id=$1),0)`, o.UserID).Scan(&total)
+	if err != nil {
+		return "", err
+	}
+	if total <= 0 {
+		return voiceassets.CloneDisabled, nil
+	}
 	var free bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(
+	err = r.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM organization_voice_speaker_slots s JOIN organization_voice_assets h ON h.id=s.asset_id WHERE h.user_id=$2)<$3
+        AND EXISTS(
         SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS c(account_id BIGINT,speaker_id TEXT)
-        LEFT JOIN organization_voice_speaker_slots s USING(account_id,speaker_id)
-        WHERE s.asset_id IS NULL AND s.retired_at IS NULL AND COALESCE(s.remaining_trainings,1)>0 AND (
-            (EXISTS(SELECT 1 FROM organization_voice_slot_policies WHERE user_id=$2 AND managed) AND s.allocated_user_id=$2)
-            OR (NOT EXISTS(SELECT 1 FROM organization_voice_slot_policies WHERE user_id=$2 AND managed) AND s.allocated_user_id IS NULL)))`, voiceSlotsJSON(voiceassets.SortedSlots(slots)), o.UserID).Scan(&free)
-	return free, err
+        JOIN organization_voice_speaker_slots s USING(account_id,speaker_id)
+        WHERE s.asset_id IS NULL AND s.allocated_user_id=$2 AND s.`+usableVoiceSlot+`)`, voiceSlotsJSON(voiceassets.SortedSlots(slots)), o.UserID, total).Scan(&free)
+	if err != nil {
+		return "", err
+	}
+	if !free {
+		return voiceassets.CloneSlotUnavailable, nil
+	}
+	return voiceassets.CloneAvailable, nil
 }
