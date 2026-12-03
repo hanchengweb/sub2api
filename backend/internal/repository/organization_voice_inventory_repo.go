@@ -137,7 +137,8 @@ func (r *organizationVoiceAssetRepository) ImportedSlots(ctx context.Context, ac
 
 // ImportSlots adds speakers to the inventory, unreserved, and records one audit
 // row naming them only by masked label. A speaker already on record, under any
-// account, is left as it is.
+// account, is left as it is; an imported one the supplier never answered for is
+// returned again so that the batch can be verified a second time.
 func (r *organizationVoiceAssetRepository) ImportSlots(ctx context.Context, change voiceassets.SlotImport, actorID int64) (*voiceassets.ImportResult, []voiceassets.Slot, bool, error) {
 	if err := change.Validate(); err != nil {
 		return nil, nil, false, err
@@ -201,6 +202,17 @@ func (r *organizationVoiceAssetRepository) ImportSlots(ctx context.Context, chan
 			}
 			if n, _ := res.RowsAffected(); n == 1 {
 				line.Status = voiceassets.ImportImported
+				added = append(added, voiceassets.Slot{AccountID: change.AccountID, SpeakerID: entry.SpeakerID})
+			}
+		} else {
+			// Submitting a batch again checks the speakers the supplier never answered for.
+			var unverified bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM organization_voice_speaker_slots
+                WHERE account_id=$1 AND speaker_id=$2 AND imported_at IS NOT NULL AND remaining_trainings IS NULL AND retired_at IS NULL)`,
+				change.AccountID, entry.SpeakerID).Scan(&unverified); err != nil {
+				return nil, nil, false, err
+			}
+			if unverified {
 				added = append(added, voiceassets.Slot{AccountID: change.AccountID, SpeakerID: entry.SpeakerID})
 			}
 		}

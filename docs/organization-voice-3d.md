@@ -303,8 +303,9 @@ untouched, and reports each entry by its position as `imported`, `invalid`,
 read-only `get_voice` check as `cmd/voice-slot-reconcile` for the newly added
 speakers only, eight at a time, and records the result in the response and the
 audit receipt (`reconcile`: verified, unconfirmed, activated, exhausted). A speaker
-the supplier did not answer for stays unverified and is not offered; rerun
-`voice-slot-reconcile --execute` to check it again. The import is idempotent by
+the supplier did not answer for stays unverified and is not offered; submit the
+same list again (imported speakers still unverified are checked once more) or run
+`voice-slot-reconcile --execute`. The import is idempotent by
 `request_id`; the generic admin audit log omits the request body, and the
 `organization_voice_slot_imports` row keeps only masked labels. The account must be
 an active `volcengine_speech` API-key account at `https://openspeech.bytedance.com`

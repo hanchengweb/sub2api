@@ -206,6 +206,23 @@ func TestVoiceImportVerifiesNewSpeakersThenTheyCanBeAssigned(t *testing.T) {
 	_ = rs.Close()
 	require.Equal(t, map[string]string{"S_fresh1": "15/", "S_fresh2": "10/", "S_used": "0/supplier_activated", "S_old": "15/", "S_lost": "-/"}, rows)
 
+	// Submitting the batch again asks only about the speaker nobody answered for.
+	before := supplier.asked
+	late := 12
+	supplier.answers["S_lost"] = voiceassets.TrainingResult{Status: "untrained", Remaining: &late}
+	second := importRequest(7, "S_fresh1", "S_fresh2", "S_used", "S_old", "S_lost")
+	again, err := service.ImportSlots(ctx, second, 9)
+	require.NoError(t, err)
+	require.Zero(t, again.Imported)
+	require.Equal(t, 5, again.AlreadyPresent)
+	require.Equal(t, voiceassets.ImportReconcile{Verified: 1}, *again.Reconcile)
+	require.Equal(t, before+1, supplier.asked)
+	var lost int
+	require.NoError(t, db.QueryRow(`SELECT remaining_trainings FROM organization_voice_speaker_slots WHERE speaker_id='S_lost'`).Scan(&lost))
+	require.Equal(t, 12, lost)
+	_, err = db.Exec(`UPDATE organization_voice_speaker_slots SET remaining_trainings=NULL,last_synced_at=NULL WHERE speaker_id='S_lost'`)
+	require.NoError(t, err)
+
 	// The routes offer imported speakers; assignment takes the verified ones only.
 	slots := []voiceassets.Slot{{AccountID: 7, SpeakerID: "S_fresh1"}, {AccountID: 7, SpeakerID: "S_fresh2"}, {AccountID: 7, SpeakerID: "S_used"}, {AccountID: 7, SpeakerID: "S_lost"}}
 	imported, err := store.ImportedSlots(ctx, 7)

@@ -220,7 +220,8 @@ func (c SlotAssign) Digest() string {
 type InventoryStore interface {
 	SlotInventory(context.Context, InventoryFilter, bool) (*Inventory, error)
 	// ImportSlots records the speakers and an audit receipt. It returns the
-	// speakers newly added, which still need their trainings verified, and whether
+	// speakers newly added, or imported earlier and never verified, which still need
+	// their trainings checked with the supplier, and whether
 	// the request was already applied.
 	ImportSlots(context.Context, SlotImport, int64) (*ImportResult, []Slot, bool, error)
 	RecordImportReconcile(context.Context, string, ImportReconcile) error
