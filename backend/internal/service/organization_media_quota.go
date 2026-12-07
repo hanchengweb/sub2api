@@ -62,6 +62,15 @@ type MediaQuotaSummary struct {
 	HasMore    bool                    `json:"has_more"`
 	UpdatedAt  time.Time               `json:"updated_at"`
 }
+
+// MediaQuotaExpiry is the latest expiry among one organization's lots of one kind that
+// still have available units. Expired lots are included so an operator can see a lapse;
+// a kind that was never granted or is used up has no entry.
+type MediaQuotaExpiry struct {
+	OrganizationID string    `json:"organization_id"`
+	Kind           string    `json:"kind"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
 type MediaQuotaClaim struct {
 	UserID, APIKeyID               int64
 	RequestID, Digest, Kind, Model string
@@ -74,6 +83,8 @@ type OrganizationMediaQuotaRepository interface {
 	Enabled(context.Context, int64) (bool, error)
 	Grant(context.Context, int64, MediaQuotaGrant) (int64, error)
 	Summary(context.Context, int64, int) (*MediaQuotaSummary, error)
+	// Expiries reads every organization of one issuer and environment in a single query.
+	Expiries(ctx context.Context, issuer, environment string) ([]MediaQuotaExpiry, error)
 	Reserve(context.Context, MediaQuotaClaim) (*MediaQuotaReservation, error)
 	Bind(context.Context, int64, string, string) error
 	Settle(context.Context, int64, string, string, int64, string) error

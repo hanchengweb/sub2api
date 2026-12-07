@@ -3,6 +3,7 @@ package admin
 import (
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -31,6 +32,26 @@ func (h *AdminAPIKeyHandler) OrganizationMediaQuota(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+// OrganizationMediaExpiries is a read-only batch view, so operators can list expiring
+// media quota without one request per organization.
+func (h *AdminAPIKeyHandler) OrganizationMediaExpiries(c *gin.Context) {
+	issuer, environment := strings.TrimSpace(c.Param("issuer")), c.Param("environment")
+	if issuer == "" || len(issuer) > 80 || (environment != "test" && environment != "production") {
+		response.ErrorFrom(c, service.ErrServiceAccountIdentity)
+		return
+	}
+	if h.mediaQuota == nil {
+		response.Error(c, 503, "media_quota_unavailable")
+		return
+	}
+	items, err := h.mediaQuota.Expiries(c.Request.Context(), issuer, environment)
+	if err != nil {
+		response.Error(c, 503, "media_quota_unavailable")
+		return
+	}
+	response.Success(c, gin.H{"organization_issuer": issuer, "organization_environment": environment, "items": items})
 }
 func (h *AdminAPIKeyHandler) GrantOrganizationMediaQuota(c *gin.Context) {
 	f, err := organizationFilters(c)

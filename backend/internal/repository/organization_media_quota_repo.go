@@ -325,6 +325,23 @@ func settleOrganizationMediaQuota(ctx context.Context, tx *sql.Tx, userID int64,
 	return nil
 }
 
+func (r *organizationMediaQuotaRepository) Expiries(ctx context.Context, issuer, environment string) ([]service.MediaQuotaExpiry, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT u.organization_id,l.kind,MAX(g.expires_at) FROM organization_media_lots l JOIN organization_media_grants g ON g.id=l.grant_id JOIN users u ON u.id=g.user_id WHERE u.account_type='organization_service' AND u.deleted_at IS NULL AND u.organization_issuer=$1 AND u.organization_environment=$2 AND l.amount>l.reserved+l.consumed GROUP BY u.organization_id,l.kind ORDER BY u.organization_id,l.kind`, issuer, environment)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []service.MediaQuotaExpiry{}
+	for rows.Next() {
+		var item service.MediaQuotaExpiry
+		if err = rows.Scan(&item.OrganizationID, &item.Kind, &item.ExpiresAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (r *organizationMediaQuotaRepository) FailVerifiedTask(ctx context.Context, taskID string) error {
 	// The signed provider callback must also match an existing billed task owner.
 	rows, err := r.db.QueryContext(ctx, `SELECT DISTINCT b.user_id FROM organization_media_task_bindings b JOIN media_task_charges c ON c.task_id=b.task_id AND c.user_id=b.user_id WHERE b.task_id=$1`, taskID)
