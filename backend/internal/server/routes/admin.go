@@ -296,6 +296,7 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	organizations.PUT("/voice-clone-slots", h.Admin.APIKey.SetOrganizationVoiceCloneSlots)
 	organizations.GET("/voice-clone-slots/items", h.Admin.APIKey.OrganizationVoiceCloneSlotItems)
 	organizations.POST("/voice-clone-slots/assign", h.Admin.APIKey.AssignOrganizationVoiceCloneSlots)
+	admin.GET("/organization-media-expiry/:issuer/:environment", h.Admin.APIKey.OrganizationMediaExpiries)
 	voiceSlots := admin.Group("/voice-clone-slots")
 	voiceSlots.GET("/inventory", h.Admin.APIKey.VoiceCloneSlotInventory)
 	voiceSlots.POST("/import", h.Admin.APIKey.ImportVoiceCloneSlots)

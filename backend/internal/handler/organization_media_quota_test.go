@@ -53,6 +53,9 @@ func (s *mediaQuotaStub) Settle(_ context.Context, _ int64, _, _ string, n int64
 }
 func (s *mediaQuotaStub) ValidateDispatch(context.Context, int64, string) error { return s.dispatchErr }
 func (s *mediaQuotaStub) FailVerifiedTask(context.Context, string) error        { return nil }
+func (s *mediaQuotaStub) Expiries(context.Context, string, string) ([]service.MediaQuotaExpiry, error) {
+	return nil, nil
+}
 func quotaRouter(stub *mediaQuotaStub, account string, run func(*OpenAIGatewayHandler, *gin.Context)) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

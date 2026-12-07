@@ -223,3 +223,37 @@ func TestOrganizationMediaQuotaProviderOverrunFailsClosed(t *testing.T) {
 	_, err = r.Reserve(ctx, mediaClaim("blocked-request", "image", 1))
 	require.ErrorIs(t, err, service.ErrMediaQuotaReview)
 }
+
+func TestOrganizationMediaQuotaExpiriesKeepLatestLotWithBalance(t *testing.T) {
+	db, repo := mediaQuotaTestDB(t)
+	ctx := context.Background()
+	_, err := db.Exec(`ALTER TABLE users ADD organization_issuer TEXT, ADD organization_id TEXT, ADD organization_environment TEXT; UPDATE users SET organization_issuer='issuer-a', organization_environment='test', organization_id='org-'||id`)
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Second)
+	grant := func(user int64, id string, version, images, seconds int64, expires time.Time) {
+		g := mediaGrant(id, images, seconds)
+		g.ExpectedVersion, g.EffectiveAt, g.ExpiresAt = version, now.Add(-48*time.Hour), expires
+		_, e := repo.Grant(ctx, user, g)
+		require.NoError(t, e)
+	}
+	// Images: a later batch supersedes the one about to expire. Video: lapsed, units left.
+	grant(1, "expiry-soon-01", 0, 5, 0, now.Add(24*time.Hour))
+	grant(1, "expiry-later-1", 1, 5, 0, now.Add(720*time.Hour))
+	grant(1, "expiry-lapsed1", 2, 0, 9, now.Add(-time.Hour))
+	// Used up: no entry. Another environment: not listed.
+	grant(2, "expiry-used-up", 0, 1, 0, now.Add(24*time.Hour))
+	_, err = db.Exec(`UPDATE organization_media_lots l SET consumed=l.amount FROM organization_media_grants g WHERE g.id=l.grant_id AND g.user_id=2`)
+	require.NoError(t, err)
+
+	items, err := repo.Expiries(ctx, "issuer-a", "test")
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	require.Equal(t, []string{"org-1", "image"}, []string{items[0].OrganizationID, items[0].Kind})
+	require.True(t, items[0].ExpiresAt.Equal(now.Add(720*time.Hour)))
+	require.Equal(t, []string{"org-1", "video"}, []string{items[1].OrganizationID, items[1].Kind})
+	require.True(t, items[1].ExpiresAt.Equal(now.Add(-time.Hour)))
+
+	other, err := repo.Expiries(ctx, "issuer-a", "production")
+	require.NoError(t, err)
+	require.Empty(t, other)
+}
