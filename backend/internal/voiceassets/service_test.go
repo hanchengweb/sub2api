@@ -378,6 +378,13 @@ func TestRouteFailureCannotAdoptAnUnverifiedExistingSupplierVoice(t *testing.T) 
 	require.Equal(t, CloneAvailable, state)
 }
 
+func memory(t *testing.T, s *Service) *memoryStore {
+	t.Helper()
+	store, ok := s.Store.(*memoryStore)
+	require.True(t, ok)
+	return store
+}
+
 // claimOnly leaves what a process exit during the preflight leaves behind.
 func claimOnly(t *testing.T, s *Service, o mediatasks.Owner) *Asset {
 	t.Helper()
@@ -401,7 +408,7 @@ func TestPendingCloneIsGivenUpOnlyAfterItsRequestMustHaveEnded(t *testing.T) {
 	require.Equal(t, "indeterminate", got.Status)
 	require.Equal(t, CodeVerificationPending, got.Error.Code)
 
-	s.Store.(*memoryStore).age(a.ID)
+	memory(t, s).age(a.ID)
 	got, e = s.Refresh(ctx, o, a.ID)
 	require.NoError(t, e)
 	require.Equal(t, "failed", got.Status)
@@ -421,7 +428,7 @@ func TestPendingCloneIsGivenUpOnlyAfterItsRequestMustHaveEnded(t *testing.T) {
 func TestAbandonedAttemptNeverTrains(t *testing.T) {
 	sup := &speakerSupplier{remaining: 15}
 	s, o := speakerService(sup)
-	store := s.Store.(*memoryStore)
+	store := memory(t, s)
 	sup.onQuery = func() {
 		sup.onQuery = nil
 		for id := range store.values {
@@ -448,7 +455,7 @@ func TestLostTrainingFailsOnceTheSpeakerIsStillEmpty(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, "indeterminate", got.Status)
 
-	s.Store.(*memoryStore).age(a.ID)
+	memory(t, s).age(a.ID)
 	got, e = s.Refresh(ctx, o, a.ID)
 	require.NoError(t, e)
 	require.Equal(t, "failed", got.Status)
@@ -463,7 +470,7 @@ func TestArrivedTrainingBecomesReadyHoweverOld(t *testing.T) {
 	ctx := context.Background()
 	a, e := s.Clone(ctx, o, uuid.NewString(), "声音", "wav", "", wavSample(), true)
 	require.NoError(t, e)
-	s.Store.(*memoryStore).age(a.ID)
+	memory(t, s).age(a.ID)
 	got, e := s.Refresh(ctx, o, a.ID)
 	require.NoError(t, e)
 	require.Equal(t, "ready", got.Status)
