@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -198,7 +199,9 @@ func (s *OfficialSupplier) speech(ctx context.Context, p Provider, o Owner, requ
 	if r.VoiceAssetID != "" {
 		voice, resource = r.ResolvedVoice, r.ResourceID
 	}
-	params := map[string]any{"text": r.Input, "speaker": voice, "audio_params": map[string]any{"format": "mp3", "sample_rate": 24000, "speech_rate": (r.Speed - 1) * 100}, "additions": string(additions)}
+	// speech_rate 在火山侧是 int32，浮点换算的尾数（1.2 → 19.999999999999996）必须先取整。
+	speechRate := int(math.Round((r.Speed - 1) * 100))
+	params := map[string]any{"text": r.Input, "speaker": voice, "audio_params": map[string]any{"format": "mp3", "sample_rate": 24000, "speech_rate": speechRate}, "additions": string(additions)}
 	if resource == CloneModel {
 		params["model"] = "seed-tts-2.0-expressive"
 	}

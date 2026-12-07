@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -78,6 +79,60 @@ func TestSpeechV2ProtocolAndTerminalReceipt(t *testing.T) {
 		t.Fatal(out.Status, string(out.ProviderUsage))
 	}
 }
+
+// 火山的整数字段是 int32：带小数的 speech_rate（1.2 换算得 19.999999999999996）会让整单被拒。
+func TestSpeechRequestSendsIntegerNumbers(t *testing.T) {
+	var body []byte
+	s := &OfficialSupplier{Client: fixtureClient(func(req *http.Request) (*http.Response, error) {
+		body, _ = io.ReadAll(req.Body)
+		return response(200, ""), nil
+	})}
+	want := map[float64]int{1.204: 20, 1.206: 21, 0.796: -20, 0.794: -21}
+	// 0.50 到 2.00 逐 0.01，覆盖 0.05、0.1、0.25 等常用步进。
+	for percent := 50; percent <= 200; percent++ {
+		want[float64(percent)/100] = percent - 100
+	}
+	for speed, rate := range want {
+		r, _, _, err := Normalize(Audio, Request{Model: SpeechModel, Input: "你好", Speed: speed})
+		if err != nil {
+			t.Fatal(speed, err)
+		}
+		body = nil
+		s.Submit(context.Background(), Provider{Kind: Audio, Key: "fixture"}, Owner{UserID: 7}, "123e4567-e89b-42d3-a456-426614174000", r)
+		var sent struct {
+			Params struct {
+				Audio map[string]json.RawMessage `json:"audio_params"`
+			} `json:"req_params"`
+		}
+		if err := json.Unmarshal(body, &sent); err != nil {
+			t.Fatal(speed, err)
+		}
+		if got := string(sent.Params.Audio["speech_rate"]); got != strconv.Itoa(rate) {
+			t.Errorf("speed %v: speech_rate = %s, want %d", speed, got, rate)
+		}
+		if got := string(sent.Params.Audio["sample_rate"]); got != "24000" {
+			t.Errorf("speed %v: sample_rate = %s", speed, got)
+		}
+		// 整个请求体里不允许出现任何非 int32 写法的数值。
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.UseNumber()
+		for {
+			token, err := decoder.Token()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(speed, err)
+			}
+			if n, ok := token.(json.Number); ok {
+				if _, err := strconv.ParseInt(n.String(), 10, 32); err != nil {
+					t.Errorf("speed %v: non-integer number %s", speed, n)
+				}
+			}
+		}
+	}
+}
+
 func TestCloneSynthesisPinsResourceSpeakerAndExpressiveInstructions(t *testing.T) {
 	r, units, _, err := Normalize(Audio, Request{Model: CloneModel, Input: "你好", VoiceAssetID: "123e4567-e89b-42d3-a456-426614174000", Scene: "teaching", Emotion: "tender", Speed: 1})
 	if err != nil || units != 2 {
