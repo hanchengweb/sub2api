@@ -109,7 +109,15 @@ func (h *OrganizationMediaTaskHandler) cloneAvailability(ctx context.Context, o 
 	if e != nil {
 		return gin.H{"available": false, "reason": "media_route_unavailable"}
 	}
-	return cloneStateAvailability(state)
+	value := cloneStateAvailability(state)
+	if state == voiceassets.CloneSlotUnavailable {
+		// Numbers only explain the refusal; without them the client keeps its
+		// general message.
+		if usage, err := h.voices.Usage(ctx, o); err == nil {
+			value["usage"] = usage
+		}
+	}
+	return value
 }
 
 // cloneStateAvailability tells "not enabled" from "enabled but full": they need

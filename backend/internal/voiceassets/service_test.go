@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/mediatasks"
 	"github.com/google/uuid"
@@ -84,7 +85,10 @@ func (s *memoryStore) ClaimClone(_ context.Context, a *Asset, slots []Slot) (*As
 		if !s.used[slot] && !s.retired[slot] {
 			s.used[slot] = true
 			a.AccountID, a.SpeakerID, a.Recycled = slot.AccountID, slot.SpeakerID, s.released[slot]
-			s.values[a.ID] = cloneAsset(a)
+			stored := cloneAsset(a)
+			// The repository writes the pending marker with the claim.
+			stored.Error = &mediatasks.TaskError{Code: CodeVerificationPending}
+			s.values[a.ID] = stored
 			return a, true, nil
 		}
 	}
@@ -148,6 +152,36 @@ func (s *memoryStore) CloneState(_ context.Context, _ mediatasks.Owner, slots []
 		}
 	}
 	return CloneSlotUnavailable, nil
+}
+
+func (s *memoryStore) BeginTraining(_ context.Context, a *Asset) (bool, error) {
+	s.Lock()
+	defer s.Unlock()
+	old := s.values[a.ID]
+	if old == nil || old.Deleted || old.Error == nil || old.Error.Code != CodeVerificationPending {
+		return false, nil
+	}
+	old.Error, old.TrainingBaseline = nil, a.TrainingBaseline
+	return true, nil
+}
+func (s *memoryStore) AbandonClone(_ context.Context, id string, age time.Duration) error {
+	s.Lock()
+	defer s.Unlock()
+	old := s.values[id]
+	if old != nil && !old.Deleted && old.Error != nil && old.Error.Code == CodeVerificationPending && time.Since(old.CreatedAt) >= age {
+		old.Status, old.Error = "failed", &mediatasks.TaskError{Code: CodeNotSubmitted}
+	}
+	return nil
+}
+func (s *memoryStore) CloneUsage(context.Context, mediatasks.Owner) (SlotUsage, error) {
+	return SlotUsage{}, nil
+}
+
+// age moves a claim into the past, beyond the time its request could still run.
+func (s *memoryStore) age(id string) {
+	s.Lock()
+	defer s.Unlock()
+	s.values[id].CreatedAt = time.Now().Add(-SubmitWindow - time.Second)
 }
 
 type fixtureRoutes struct {
@@ -328,13 +362,112 @@ func TestRouteFailureCannotAdoptAnUnverifiedExistingSupplierVoice(t *testing.T) 
 	a, e := s.Clone(context.Background(), o, uuid.NewString(), "个人声音", "wav", "", wavSample(), true)
 	require.NoError(t, e)
 	require.False(t, a.CanSynthesize)
-	require.Equal(t, "voice_clone_verification_pending", a.Error.Code)
+	require.Equal(t, "failed", a.Status)
+	require.Equal(t, CodeNotSubmitted, a.Error.Code)
 	routes.reopenErr = nil
 	a, e = s.Refresh(context.Background(), o, a.ID)
 	require.NoError(t, e)
+	require.Equal(t, "failed", a.Status)
 	require.False(t, a.CanSynthesize)
 	require.Zero(t, p.queries.Load())
 	require.Zero(t, p.trains.Load())
+	// Nothing was sent, so deleting the failed attempt frees its speaker.
+	require.NoError(t, s.Delete(context.Background(), o, a.ID))
+	state, e := s.Cloning(context.Background(), o)
+	require.NoError(t, e)
+	require.Equal(t, CloneAvailable, state)
+}
+
+// claimOnly leaves what a process exit during the preflight leaves behind.
+func claimOnly(t *testing.T, s *Service, o mediatasks.Owner) *Asset {
+	t.Helper()
+	a := &Asset{ID: uuid.NewString(), Kind: "clone", Model: mediatasks.CloneModel, Owner: o, Enabled: true, Status: "indeterminate",
+		RequestID: uuid.NewString(), CreatedAt: time.Now(), Error: &mediatasks.TaskError{Code: CodeVerificationPending}}
+	claimed, created, e := s.Store.ClaimClone(context.Background(), a, []Slot{{7, "S_prepaid"}})
+	require.NoError(t, e)
+	require.True(t, created)
+	return claimed
+}
+
+func TestPendingCloneIsGivenUpOnlyAfterItsRequestMustHaveEnded(t *testing.T) {
+	// The speaker reports somebody's voice: it must not become this asset's.
+	sup := &speakerSupplier{remaining: 14, trained: true}
+	s, o := speakerService(sup)
+	ctx := context.Background()
+	a := claimOnly(t, s, o)
+
+	got, e := s.Refresh(ctx, o, a.ID)
+	require.NoError(t, e)
+	require.Equal(t, "indeterminate", got.Status)
+	require.Equal(t, CodeVerificationPending, got.Error.Code)
+
+	s.Store.(*memoryStore).age(a.ID)
+	got, e = s.Refresh(ctx, o, a.ID)
+	require.NoError(t, e)
+	require.Equal(t, "failed", got.Status)
+	require.Equal(t, CodeNotSubmitted, got.Error.Code)
+	require.False(t, got.CanSynthesize)
+	require.Zero(t, sup.queries)
+	require.Zero(t, sup.trains)
+
+	require.NoError(t, s.Delete(ctx, o, a.ID))
+	state, e := s.Cloning(ctx, o)
+	require.NoError(t, e)
+	require.Equal(t, CloneAvailable, state)
+}
+
+// A request that outlives its attempt must not train the speaker afterwards: by
+// then it may already belong to another voice.
+func TestAbandonedAttemptNeverTrains(t *testing.T) {
+	sup := &speakerSupplier{remaining: 15}
+	s, o := speakerService(sup)
+	store := s.Store.(*memoryStore)
+	sup.onQuery = func() {
+		sup.onQuery = nil
+		for id := range store.values {
+			store.age(id)
+			require.NoError(t, store.AbandonClone(context.Background(), id, SubmitWindow))
+		}
+	}
+	a, e := s.Clone(context.Background(), o, uuid.NewString(), "声音", "wav", "", wavSample(), true)
+	require.NoError(t, e)
+	require.Equal(t, "failed", a.Status)
+	require.Equal(t, CodeNotSubmitted, a.Error.Code)
+	require.Zero(t, sup.trains)
+}
+
+// The training request was sent and lost: only the supplier can say so.
+func TestLostTrainingFailsOnceTheSpeakerIsStillEmpty(t *testing.T) {
+	sup := &speakerSupplier{remaining: 15, dropTrain: true}
+	s, o := speakerService(sup)
+	ctx := context.Background()
+	a, e := s.Clone(ctx, o, uuid.NewString(), "声音", "wav", "", wavSample(), true)
+	require.NoError(t, e)
+
+	got, e := s.Refresh(ctx, o, a.ID)
+	require.NoError(t, e)
+	require.Equal(t, "indeterminate", got.Status)
+
+	s.Store.(*memoryStore).age(a.ID)
+	got, e = s.Refresh(ctx, o, a.ID)
+	require.NoError(t, e)
+	require.Equal(t, "failed", got.Status)
+	require.Equal(t, CodeNotSubmitted, got.Error.Code)
+	require.Equal(t, 1, sup.trains)
+}
+
+// The training arrived although its reply was lost: the supplier's answer wins.
+func TestArrivedTrainingBecomesReadyHoweverOld(t *testing.T) {
+	sup := &speakerSupplier{remaining: 15}
+	s, o := speakerService(sup)
+	ctx := context.Background()
+	a, e := s.Clone(ctx, o, uuid.NewString(), "声音", "wav", "", wavSample(), true)
+	require.NoError(t, e)
+	s.Store.(*memoryStore).age(a.ID)
+	got, e := s.Refresh(ctx, o, a.ID)
+	require.NoError(t, e)
+	require.Equal(t, "ready", got.Status)
+	require.Equal(t, 1, sup.trains)
 }
 func TestDecodeMP3AndM4AFromMemoryOnly(t *testing.T) {
 	if !DecoderAvailable() {
@@ -369,6 +502,8 @@ type speakerSupplier struct {
 	remaining int
 	dropTrain bool
 	trains    int
+	queries   int
+	onQuery   func()
 }
 
 func (s *speakerSupplier) result() TrainingResult {
@@ -389,8 +524,12 @@ func (s *speakerSupplier) Train(context.Context, mediatasks.Provider, string, st
 	return TrainingResult{Status: "indeterminate", ErrorCode: "voice_clone_unconfirmed"}
 }
 func (s *speakerSupplier) Query(context.Context, mediatasks.Provider, string, string) TrainingResult {
+	if s.onQuery != nil {
+		s.onQuery()
+	}
 	s.Lock()
 	defer s.Unlock()
+	s.queries++
 	return s.result()
 }
 

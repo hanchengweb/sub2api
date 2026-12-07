@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/mediatasks"
 	"github.com/Wei-Shaw/sub2api/internal/voiceassets"
@@ -46,7 +47,11 @@ func scanVoiceAsset(row interface{ Scan(...any) error }) (*voiceassets.Asset, er
 		a.TrainingBaseline = &v
 	}
 	if code != "" {
-		a.Error = &mediatasks.TaskError{Code: code, Message: "克隆结果需要核对，请查询原声音资产，勿重复上传。"}
+		message := "克隆结果需要核对，请查询原声音资产，勿重复上传。"
+		if code == voiceassets.CodeNotSubmitted {
+			message = voiceassets.NotSubmittedMessage
+		}
+		a.Error = &mediatasks.TaskError{Code: code, Message: message}
 	}
 	return a, nil
 }
@@ -252,6 +257,58 @@ func (r *organizationVoiceAssetRepository) UpdateTraining(ctx context.Context, a
         retired_reason=CASE WHEN $3 AND retired_at IS NULL THEN $4 ELSE retired_reason END,
         retired_at=CASE WHEN $3 THEN COALESCE(retired_at,NOW()) ELSE retired_at END WHERE asset_id=$1`, a.ID, remaining, a.RetireSlot, reason)
 	return e
+}
+
+// BeginTraining and AbandonClone both require the pending marker on the same row,
+// so only one of them can ever win a given attempt.
+func (r *organizationVoiceAssetRepository) BeginTraining(ctx context.Context, a *voiceassets.Asset) (bool, error) {
+	var baseline any
+	if a.TrainingBaseline != nil {
+		baseline = *a.TrainingBaseline
+	}
+	tx, e := r.db.BeginTx(ctx, nil)
+	if e != nil {
+		return false, e
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, e := tx.ExecContext(ctx, `UPDATE organization_voice_assets SET error_code='',training_baseline=COALESCE(training_baseline,$2::INTEGER),updated_at=NOW()
+        WHERE id=$1 AND kind='clone' AND deleted_at IS NULL AND status='indeterminate' AND error_code=$3`, a.ID, baseline, voiceassets.CodeVerificationPending)
+	if e != nil {
+		return false, e
+	}
+	n, e := result.RowsAffected()
+	if e != nil || n != 1 {
+		return false, e
+	}
+	if a.Remaining != nil {
+		if _, e = tx.ExecContext(ctx, `UPDATE organization_voice_speaker_slots SET remaining_trainings=$2 WHERE asset_id=$1`, a.ID, *a.Remaining); e != nil {
+			return false, e
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		return false, e
+	}
+	return true, nil
+}
+
+func (r *organizationVoiceAssetRepository) AbandonClone(ctx context.Context, id string, olderThan time.Duration) error {
+	_, e := r.db.ExecContext(ctx, `UPDATE organization_voice_assets SET status='failed',error_code=$2,updated_at=NOW()
+        WHERE id=$1 AND kind='clone' AND deleted_at IS NULL AND status='indeterminate' AND error_code=$3
+        AND created_at<=NOW()-$4::BIGINT*INTERVAL '1 second'`, id, voiceassets.CodeNotSubmitted, voiceassets.CodeVerificationPending, int64(olderThan/time.Second))
+	return e
+}
+
+// CloneUsage counts Used the way a claim does, so a refusal and its numbers agree.
+func (r *organizationVoiceAssetRepository) CloneUsage(ctx context.Context, o mediatasks.Owner) (voiceassets.SlotUsage, error) {
+	var u voiceassets.SlotUsage
+	e := r.db.QueryRowContext(ctx, `SELECT
+        COALESCE((SELECT total_slots FROM organization_voice_slot_policies WHERE user_id=$1),0),
+        (SELECT COUNT(*) FROM organization_voice_speaker_slots s JOIN organization_voice_assets h ON h.id=s.asset_id WHERE h.user_id=$1),
+        (SELECT COUNT(*) FROM organization_voice_speaker_slots s JOIN organization_voice_assets h ON h.id=s.asset_id WHERE h.user_id=$1 AND h.actor_id=$2 AND h.deleted_at IS NULL),
+        COUNT(*) FILTER (WHERE remaining_trainings=0 OR retired_reason=$3),
+        COUNT(*) FILTER (WHERE retired_at IS NOT NULL AND remaining_trainings IS DISTINCT FROM 0 AND retired_reason IS DISTINCT FROM $3)
+        FROM organization_voice_speaker_slots WHERE allocated_user_id=$1 AND asset_id IS NULL`, o.UserID, o.ActorID, voiceassets.RetireExhausted).Scan(&u.Total, &u.Used, &u.Mine, &u.Exhausted, &u.Retired)
+	return u, e
 }
 func (r *organizationVoiceAssetRepository) CloneState(ctx context.Context, o mediatasks.Owner, slots []voiceassets.Slot) (voiceassets.CloneState, error) {
 	var total int64

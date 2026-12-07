@@ -29,6 +29,33 @@ const (
 	CloneSlotUnavailable CloneState = "voice_clone_slot_unavailable"
 )
 
+// SlotUsage counts an organization's clone allowance for the member asking, so a
+// refusal can say why. It carries numbers only: no names, assets or speakers.
+type SlotUsage struct {
+	Total int64 `json:"total"`
+	Used  int64 `json:"used"`
+	// Mine is how many of the used slots hold the asking member's own voices.
+	Mine int64 `json:"mine"`
+	// Exhausted and Retired count free reserved speakers that cannot be trained
+	// again: no trainings left, or closed for any other reason.
+	Exhausted int64 `json:"exhausted"`
+	Retired   int64 `json:"retired"`
+}
+
+// A claim stores CodeVerificationPending and clears it only right before the
+// training request, so an asset that still carries it never sent one.
+// CodeNotSubmitted is where such an attempt ends: the asset has failed and may be
+// deleted, which frees its speaker.
+const (
+	CodeVerificationPending = "voice_clone_verification_pending"
+	CodeNotSubmitted        = "voice_clone_not_submitted"
+	NotSubmittedMessage     = "训练没有提交到供应商，可以删除这条后重新克隆。"
+)
+
+// SubmitWindow is how long after its claim a clone request may still be working.
+// The preflight and the training share a 90 second budget.
+const SubmitWindow = 5 * time.Minute
+
 // Reasons a speaker slot is retired; they are stored in retired_reason.
 const (
 	RetireExhausted = "trainings_exhausted"
@@ -86,6 +113,14 @@ type Store interface {
 	Patch(context.Context, mediatasks.Owner, string, *string, *bool) (*Asset, error)
 	Delete(context.Context, mediatasks.Owner, string) error
 	UpdateTraining(context.Context, *Asset) error
+	// BeginTraining clears the pending marker before the training request. It
+	// reports false when the attempt was given up or deleted in the meantime, and
+	// then no training may be sent.
+	BeginTraining(context.Context, *Asset) (bool, error)
+	// AbandonClone fails a clone that still carries the pending marker and is older
+	// than the given age; any other asset is left as it is.
+	AbandonClone(context.Context, string, time.Duration) error
+	CloneUsage(context.Context, mediatasks.Owner) (SlotUsage, error)
 	// CloneState reports whether the organization may clone now. Only slots
 	// reserved for the organization count; there is no shared pool to borrow from.
 	CloneState(context.Context, mediatasks.Owner, []Slot) (CloneState, error)
