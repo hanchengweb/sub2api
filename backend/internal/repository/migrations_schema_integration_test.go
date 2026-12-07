@@ -97,9 +97,8 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 		"'video'",
 		"video_count",
 		"image_size IS NOT NULL",
-		"'1K'",
-		"'2K'",
-		"'4K'",
+		// Migration 237 replaced the 1K/2K/4K literals with a pattern.
+		`(1|1\.5|2|4)K`,
 		"'mixed'",
 	)
 

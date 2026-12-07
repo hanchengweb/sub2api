@@ -176,3 +176,36 @@ func TestCloneRefusalsAreDistinguishedByCode(t *testing.T) {
 	require.Equal(t, gin.H{"available": false, "reason": "voice_clone_disabled"}, cloneStateAvailability(voiceassets.CloneDisabled))
 	require.Equal(t, gin.H{"available": false, "reason": "voice_clone_slot_unavailable"}, cloneStateAvailability(voiceassets.CloneSlotUnavailable))
 }
+
+type cloneUsageStore struct {
+	voiceassets.Store
+	state voiceassets.CloneState
+	err   error
+}
+
+func (s cloneUsageStore) CloneState(context.Context, mediatasks.Owner, []voiceassets.Slot) (voiceassets.CloneState, error) {
+	return s.state, nil
+}
+
+func (s cloneUsageStore) CloneUsage(context.Context, mediatasks.Owner) (voiceassets.SlotUsage, error) {
+	return voiceassets.SlotUsage{Total: 7, Used: 7, Mine: 1}, s.err
+}
+
+func TestFullCloneAllowanceReportsCountsOnly(t *testing.T) {
+	if !voiceassets.DecoderAvailable() {
+		t.Skip("ffmpeg not installed")
+	}
+	owner := mediatasks.Owner{UserID: 62, GroupID: 7, ActorID: "11111111-1111-4111-8111-111111111111"}
+	availability := func(store cloneUsageStore) string {
+		h := &OrganizationMediaTaskHandler{enabled: true, voices: &voiceassets.Service{Routes: cloneSlotRoutes(nil), Store: store}}
+		raw, err := json.Marshal(h.cloneAvailability(context.Background(), owner))
+		require.NoError(t, err)
+		return string(raw)
+	}
+	require.JSONEq(t, `{"available":false,"reason":"voice_clone_slot_unavailable","usage":{"total":7,"used":7,"mine":1,"exhausted":0,"retired":0}}`,
+		availability(cloneUsageStore{state: voiceassets.CloneSlotUnavailable}))
+	require.JSONEq(t, `{"available":false,"reason":"voice_clone_slot_unavailable"}`,
+		availability(cloneUsageStore{state: voiceassets.CloneSlotUnavailable, err: errors.New("read failed")}))
+	require.JSONEq(t, `{"available":false,"reason":"voice_clone_disabled"}`,
+		availability(cloneUsageStore{state: voiceassets.CloneDisabled}))
+}

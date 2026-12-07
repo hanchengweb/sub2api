@@ -121,7 +121,10 @@ func (s *Service) Clone(ctx context.Context, o mediatasks.Owner, requestID, name
 	// canceled request nor a process restart may issue another training POST.
 	p, e := s.Routes.Reopen(ctx, o, &mediatasks.Task{Owner: o, Kind: mediatasks.Audio, Model: a.Model, AccountID: a.AccountID})
 	if e != nil {
-		a.Error = &mediatasks.TaskError{Code: "voice_clone_verification_pending", Message: "原声音渠道暂不可用，请联系管理员核对原资产。"}
+		// Nothing was sent to the supplier. If this write is lost, a later refresh
+		// gives the attempt up from its pending marker.
+		a.Status = "failed"
+		a.Error = &mediatasks.TaskError{Code: CodeNotSubmitted, Message: NotSubmittedMessage}
 		_ = s.Store.UpdateTraining(context.WithoutCancel(ctx), a)
 		return a.Public(), nil
 	}
@@ -129,7 +132,7 @@ func (s *Service) Clone(ctx context.Context, o mediatasks.Owner, requestID, name
 	defer cancel()
 	// Never overwrite a voice unless the speaker is empty, or this platform itself
 	// trained it and released it when its asset was deleted.
-	// A crash during this check remains blocked by the persisted pending marker.
+	// A crash during this check leaves the pending marker for a refresh to give up.
 	preflight := s.Supplier.Query(call, p, a.RequestID, a.SpeakerID)
 	a.Remaining = preflight.Remaining
 	recycled := a.Recycled && preflight.Status != "untrained" && preflight.Reusable()
@@ -149,8 +152,12 @@ func (s *Service) Clone(ctx context.Context, o mediatasks.Owner, requestID, name
 		a.TrainingBaseline = &baseline
 	}
 	a.Error = nil
-	if e = s.Store.UpdateTraining(context.WithoutCancel(ctx), a); e != nil {
+	begun, e := s.Store.BeginTraining(context.WithoutCancel(ctx), a)
+	if e != nil {
 		return nil, e
+	}
+	if !begun {
+		return s.Get(context.WithoutCancel(ctx), o, a.ID)
 	}
 	result := s.Supplier.Train(call, p, a.RequestID, a.SpeakerID, "wav", canonical, demo)
 	s.apply(a, result)
@@ -168,6 +175,9 @@ func (s *Service) apply(a *Asset, r TrainingResult) {
 	a.Error = nil
 	if r.ErrorCode != "" {
 		a.Error = &mediatasks.TaskError{Code: r.ErrorCode, Message: "克隆结果需要核对，请查询原声音资产，勿重复上传。"}
+	}
+	if r.ErrorCode == CodeNotSubmitted {
+		a.Error.Message = NotSubmittedMessage
 	}
 	a.Remaining = r.Remaining
 	// An activated speaker can never be trained again, whatever count remains.
@@ -205,14 +215,29 @@ func (s *Service) Refresh(ctx context.Context, o mediatasks.Owner, id string) (*
 	if a.Kind != "clone" {
 		return a.Public(), nil
 	}
-	if a.Error != nil && (a.Error.Code == "voice_clone_verification_pending" || a.Error.Code == "voice_clone_slot_not_verified_empty") {
-		return a.Public(), nil
+	if a.Error != nil {
+		switch a.Error.Code {
+		// Neither sent a training, so whatever voice the speaker holds is not this
+		// asset's: never ask the supplier on its behalf.
+		case "voice_clone_slot_not_verified_empty", CodeNotSubmitted:
+			return a.Public(), nil
+		case CodeVerificationPending:
+			if e = s.Store.AbandonClone(ctx, a.ID, SubmitWindow); e != nil {
+				return nil, e
+			}
+			return s.Get(ctx, o, id)
+		}
 	}
 	p, e := s.Routes.Reopen(ctx, o, &mediatasks.Task{Owner: o, Kind: mediatasks.Audio, Model: a.Model, AccountID: a.AccountID})
 	if e != nil {
 		return nil, e
 	}
-	s.apply(a, s.Supplier.Query(ctx, p, a.RequestID, a.SpeakerID))
+	result := s.Supplier.Query(ctx, p, a.RequestID, a.SpeakerID)
+	// A speaker still empty long after the claim means the training never arrived.
+	if result.Status == "untrained" && a.Status == "indeterminate" && time.Since(a.CreatedAt) > SubmitWindow {
+		result.Status, result.ErrorCode = "failed", CodeNotSubmitted
+	}
+	s.apply(a, result)
 	if e = s.Store.UpdateTraining(ctx, a); e != nil {
 		return nil, e
 	}
@@ -249,6 +274,11 @@ func (s *Service) Cloning(ctx context.Context, o mediatasks.Owner) (CloneState, 
 		return "", e
 	}
 	return s.Store.CloneState(ctx, o, slots)
+}
+
+// Usage counts the organization's clone slots for the asking member.
+func (s *Service) Usage(ctx context.Context, o mediatasks.Owner) (SlotUsage, error) {
+	return s.Store.CloneUsage(ctx, o)
 }
 func (s *Service) ResolveVoiceAsset(ctx context.Context, o mediatasks.Owner, r mediatasks.Request) (mediatasks.Request, mediatasks.Provider, error) {
 	if !validOwner(o) {
