@@ -73,19 +73,36 @@ func H3UpstreamPath(a *Account) string {
 // 秘塔的 H3 单价表按「≤15 秒、≤5 张免费参考图、无参考音视频」计价；
 // 超出这些条件的请求在秘塔上价格不同，必须留给 CompShare。
 func metasoH3Eligible(canonical []byte) error {
+	if reason := metasoH3Violation(canonical); reason != "" {
+		return fmt.Errorf("%w: %s", ErrH3VendorIneligible, reason)
+	}
+	return nil
+}
+
+// 秘塔不接的几类请求；字符串同时用作 ErrH3VendorIneligible 的说明，改动会改变旧名的错误文案，别改。
+const (
+	h3ViolationResolution = "resolution"
+	h3ViolationDuration   = "duration over 15s"
+	h3ViolationAudio      = "reference audio"
+	h3ViolationImages     = "image count"
+	h3ViolationAdaptive   = "adaptive ratio needs an image"
+)
+
+// metasoH3Violation 返回第一条违反秘塔价目范围的原因，没有返回空串。
+func metasoH3Violation(canonical []byte) string {
 	switch gjson.GetBytes(canonical, "resolution").String() {
 	case "480P", "768P", "1080P", "2K":
 	default:
-		return fmt.Errorf("%w: resolution", ErrH3VendorIneligible)
+		return h3ViolationResolution
 	}
 	if gjson.GetBytes(canonical, "duration").Int() > 15 {
-		return fmt.Errorf("%w: duration over 15s", ErrH3VendorIneligible)
+		return h3ViolationDuration
 	}
 	images, first, last := 0, 0, 0
 	for _, item := range gjson.GetBytes(canonical, "content").Array() {
 		switch item.Get("type").String() {
 		case "audio_url":
-			return fmt.Errorf("%w: reference audio", ErrH3VendorIneligible)
+			return h3ViolationAudio
 		case "image_url":
 			images++
 			switch item.Get("role").String() {
@@ -97,12 +114,12 @@ func metasoH3Eligible(canonical []byte) error {
 		}
 	}
 	if images > 5 || first > 1 || last > 1 {
-		return fmt.Errorf("%w: image count", ErrH3VendorIneligible)
+		return h3ViolationImages
 	}
 	if images == 0 && gjson.GetBytes(canonical, "ratio").String() == "adaptive" {
-		return fmt.Errorf("%w: adaptive ratio needs an image", ErrH3VendorIneligible)
+		return h3ViolationAdaptive
 	}
-	return nil
+	return ""
 }
 
 // buildMetasoH3Body 把规范化后的请求翻译成秘塔的请求体。

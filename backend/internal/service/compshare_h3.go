@@ -21,7 +21,11 @@ const CompShareH3Model = "MiniMax-H3"
 const compShareH3BaseURL = "https://cp.compshare.cn"
 const CompShareH3ContextKey = "compshare_h3_snapshot"
 
-func IsCompShareH3Model(model string) bool { return strings.TrimSpace(model) == CompShareH3Model }
+// IsCompShareH3Model 判断模型名是否属于 H3：旧名 MiniMax-H3，或固定上游的线路名（见 h3_lines.go）。
+func IsCompShareH3Model(model string) bool {
+	model = strings.TrimSpace(model)
+	return model == CompShareH3Model || IsH3LineModel(model)
+}
 
 // The endpoint and API-key account jointly select this protocol; model labels alone do not.
 func (a *Account) IsCompShareH3Account() bool {
@@ -72,7 +76,8 @@ func NormalizeCompShareH3Request(body []byte) ([]byte, error) {
 			return nil, fmt.Errorf("unsupported H3 parameter: %s", k)
 		}
 	}
-	if gjson.GetBytes(body, "model").String() != CompShareH3Model {
+	// 线路名只在入口出现；规范化后的请求（回执、发给上游的请求体）一律写规范名 MiniMax-H3。
+	if requested := gjson.GetBytes(body, "model").String(); requested != CompShareH3Model && !IsH3LineModel(requested) {
 		return nil, errors.New("unsupported CompShare video model")
 	}
 	if raw, ok := in["use_context_ir"]; ok && string(raw) != "false" {
@@ -230,7 +235,10 @@ type CompShareH3Snapshot struct {
 	Credits             float64              `json:"credits"`
 	Billing             *UsageBillingCommand `json:"billing,omitempty"`
 	// Vendor 记录这笔预留提交给了哪家上游；历史行为空，等同 compshare。
-	Vendor         string `json:"vendor,omitempty"`
+	Vendor string `json:"vendor,omitempty"`
+	// Line 是用户选的线路名（MiniMax-H3-CompShare / MiniMax-H3-Metaso）；旧名与历史回执为空。
+	// 它决定重放核对的载荷哈希、用量记录里的模型名、额度预留里的模型名与失败时的文案。
+	Line           string `json:"line,omitempty"`
 	Dispatched     bool   `json:"-"`
 	Settled        bool   `json:"-"`
 	TerminalStatus string `json:"-"`
@@ -292,7 +300,7 @@ func (s *OpenAIGatewayService) FindCompShareH3Receipt(ctx context.Context, key *
 	if err != nil {
 		return nil, nil
 	}
-	live, _, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, HashUsageRequestPayload(canonical))
+	live, _, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, h3PayloadHash(canonical, H3LineOfBody(body)))
 	return live, err
 }
 
@@ -317,7 +325,8 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 	if id == "" {
 		id = generateRequestID()
 	}
-	hash := HashUsageRequestPayload(canonical)
+	line := H3LineOfBody(body)
+	hash := h3PayloadHash(canonical, line)
 	snap, attempt, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, hash)
 	if err != nil {
 		return nil, err
@@ -329,6 +338,10 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 		return nil, errors.New("H3 submission attempts exhausted for this idempotency key")
 	}
 	// 新建预留之前才判断这家上游能不能接这个请求；已有回执的重放按原上游处理，不再重判。
+	// 线路请求再多一道：账号必须是这条线路的上游，且账号映射里有线路名（没有就是停接）。
+	if line != "" && !H3AccountServesLine(a, line) {
+		return nil, ErrH3LineUnavailable
+	}
 	if a.IsMetasoH3Account() {
 		if err := metasoH3Eligible(canonical); err != nil {
 			return nil, err
@@ -355,7 +368,7 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 	if a.IsMetasoH3Account() {
 		vendor = h3VendorMetaso
 	}
-	return &CompShareH3Snapshot{RequestID: requestID, UserID: key.UserID, APIKeyID: key.ID, GroupID: *key.GroupID, AccountID: a.ID, PayloadHash: hash, Request: canonical, Resolution: res, Duration: duration, Prices: prices, Multiplier: mult, BaseCost: cost, Credits: cost * mult, Vendor: vendor}, nil
+	return &CompShareH3Snapshot{RequestID: requestID, UserID: key.UserID, APIKeyID: key.ID, GroupID: *key.GroupID, AccountID: a.ID, PayloadHash: hash, Request: canonical, Resolution: res, Duration: duration, Prices: prices, Multiplier: mult, BaseCost: cost, Credits: cost * mult, Vendor: vendor, Line: line}, nil
 }
 
 func (s *OpenAIGatewayService) ClaimCompShareH3(ctx context.Context, snap *CompShareH3Snapshot) (bool, error) {
@@ -448,6 +461,7 @@ func (s *OpenAIGatewayService) rejectH3Submission(ctx context.Context, c *gin.Co
 	}
 	httpStatus, code, message := h3SubmissionRejection(a, status)
 	rejection := &H3SubmissionFailoverError{RequestID: snap.RequestID, AccountID: a.ID, Vendor: h3Vendor(a), Status: httpStatus, Code: code, Message: message}
+	rejection.adjustForLine(snap.Line)
 	if failover {
 		return rejection
 	}
@@ -652,5 +666,5 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	out, _ := json.Marshal(data)
 	writeGrokMediaResponse(c, resp, out, s.responseHeaderFilter)
-	return &OpenAIForwardResult{RequestID: snap.RequestID, ResponseID: taskID, Model: CompShareH3Model, UpstreamModel: CompShareH3Model, CompShareH3: snap, Duration: time.Since(start)}, nil
+	return &OpenAIForwardResult{RequestID: snap.RequestID, ResponseID: taskID, Model: snap.PublicModel(), UpstreamModel: CompShareH3Model, CompShareH3: snap, Duration: time.Since(start)}, nil
 }

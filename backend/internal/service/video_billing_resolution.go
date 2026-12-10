@@ -61,6 +61,8 @@ type videoUpstreamLimit struct {
 // （grok-imagine-video 在 grok-video 前，seedance-2-fast / seedance-2-5 在 seedance-2 前），
 // 否则会被误匹配。toAPI 的默认值来自 toapis.com/model-guide/<模型> 的参数表（2026-09-27 核对）。
 var videoUpstreamLimits = []videoUpstreamLimit{
+	// 秘塔线路只接 4–15 秒（超过 15 秒秘塔整单价格翻倍，网关在提交前拒绝）；必须排在 minimax-h3 前面。
+	{Prefix: "minimax-h3-metaso", MinSeconds: 4, MaxSeconds: 15, DefaultSeconds: 5, DefaultResolution: VideoBillingResolution768P},
 	{Prefix: "minimax-h3", MinSeconds: 4, MaxSeconds: 30, DefaultSeconds: 5, DefaultResolution: VideoBillingResolution768P},
 	// Official Ark models use explicit, fixed gateway defaults. The adapter always
 	// sends duration=5 when omitted; Ark 2.5's native automatic default is not used.

@@ -1,5 +1,6 @@
 import { buildApiUrl } from './url'
 import { newId } from '@/utils/playgroundStore'
+import { isH3Model } from '@/utils/h3Lines'
 
 /**
  * 在线使用页的网关代理客户端。
@@ -236,7 +237,7 @@ export async function createVideoTask(
   opts: { resolution?: string; duration?: number; image?: string; aspect_ratio?: string; idempotencyKey?: string },
   options?: { signal?: AbortSignal }
 ): Promise<MediaTaskResult> {
-  const h3 = /^minimax-h3(?:-lite)?$/i.test(model)
+  const h3 = isH3Model(model)
   const idempotencyKey = h3 ? opts.idempotencyKey || `h3-${newId()}` : undefined
   let response: Response
   try {

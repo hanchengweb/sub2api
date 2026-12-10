@@ -1237,6 +1237,8 @@ func filterModelsByCustomList(availableModels, fallbackModels, selectedModels []
 	if len(selectedModels) == 0 {
 		return availableModels
 	}
+	// 分组列了 MiniMax-H3，就等于列了它的两条线路；线路只有在账号映射里真有它时才会出现在 available 里。
+	selectedModels = service.ExpandH3LineModels(selectedModels)
 	source := availableModels
 	if len(source) == 0 {
 		source = fallbackModels

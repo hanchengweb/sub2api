@@ -51,6 +51,10 @@ func (h *OpenAIGatewayHandler) prepareCompShareH3(c *gin.Context, key *service.A
 			c.Set(h3IneligibleContextKey, err)
 			return h3PrepareNextAccount
 		}
+		if errors.Is(err, service.ErrH3LineUnavailable) {
+			// 账号不属于这条线路（上游不对，或映射里已没有线路名）：不预留，换账号；没有账号就回「线路不可用」。
+			return h3PrepareNextAccount
+		}
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return h3PrepareResponded
 	}
@@ -70,7 +74,7 @@ func (h *OpenAIGatewayHandler) prepareCompShareH3(c *gin.Context, key *service.A
 		writeH3Replay(c, snap)
 		return h3PrepareResponded
 	}
-	result := &service.OpenAIForwardResult{RequestID: snap.RequestID, Model: service.CompShareH3Model, BillingModel: service.CompShareH3Model, UpstreamModel: service.CompShareH3Model, VideoCount: 1, VideoResolution: snap.Resolution, VideoDurationSeconds: snap.Duration, CompShareH3: snap}
+	result := &service.OpenAIForwardResult{RequestID: snap.RequestID, Model: snap.PublicModel(), BillingModel: service.CompShareH3Model, UpstreamModel: service.CompShareH3Model, VideoCount: 1, VideoResolution: snap.Resolution, VideoDurationSeconds: snap.Duration, CompShareH3: snap}
 	if err = h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{Result: result, APIKey: key, User: key.User, Account: account, APIKeyService: h.apiKeyService, RequestPayloadHash: snap.PayloadHash, InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: service.H3UpstreamPath(account), QuotaPlatform: service.QuotaPlatform(c.Request.Context(), key)}); err != nil {
 		if isH3MediaQuotaError(err) {
 			mediaQuotaError(c, err)
