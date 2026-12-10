@@ -123,7 +123,7 @@ func TestCompShareH3QuotaPartialOutputAndResolutionRefund(t *testing.T) {
 }
 
 func TestCompShareH3QuotaFailureReleasesBothReservations(t *testing.T) {
-	for _, status := range []string{"failed", "blocked", "cancelled", "submission_rejected"} {
+	for _, status := range []string{"failed", "blocked", "cancelled", "submission_rejected", "submission_failover"} {
 		t.Run(status, func(t *testing.T) {
 			f := newH3QuotaFixture(t, 10)
 			cmd := h3QuotaCommand("csh3-quota-failure", 4)

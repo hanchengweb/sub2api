@@ -62,7 +62,7 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoLookupAccount(ctx context.Con
 		return nil, ErrGrokVideoBindingNotFound
 	}
 	lookup := *account
-	if account.IsCompShareH3Account() {
+	if account.IsH3VideoAccount() {
 		// A reserved task consumes no additional provider/account quota when read.
 		lookup.Extra = make(map[string]any, len(account.Extra))
 		for k, v := range account.Extra {
@@ -74,6 +74,11 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoLookupAccount(ctx context.Con
 	}
 	transient := account.Type == AccountTypeAPIKey && account.TempUnschedulableReason == "grok upstream temporary error" && account.TempUnschedulableUntil != nil
 	if transient {
+		lookup.TempUnschedulableUntil = nil
+	}
+	// 秘塔余额不足（402）只代表不能再接新单，已建任务的状态查询、结算与下载仍要能走原账号，
+	// 否则余额告警期间用户会查不到已付费的任务。
+	if account.IsMetasoH3Account() && account.TempUnschedulableReason == "grok payment required" && account.TempUnschedulableUntil != nil {
 		lookup.TempUnschedulableUntil = nil
 	}
 	if !lookup.IsSchedulable() || !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {

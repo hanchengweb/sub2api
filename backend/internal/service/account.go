@@ -1420,7 +1420,7 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		return true
 	}
 	if capability == OpenAIEndpointCapabilityCompShareH3 {
-		return a.IsCompShareH3Account()
+		return a.IsH3VideoAccount()
 	}
 	if !a.IsOpenAICompatible() {
 		return false

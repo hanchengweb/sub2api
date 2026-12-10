@@ -235,17 +235,56 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 	}
 
+	// H3 有两家上游（CompShare、秘塔）：同一幂等键的重放必须回到原账号；
+	// 明确未建单的拒绝可以换另一家，换之前预留已整笔释放。
+	h3Generation := endpoint == service.GrokMediaEndpointVideosGenerations && service.IsCompShareH3Model(requestModel)
+	replayRequestID := ""
+	var h3Failover *service.H3SubmissionFailoverError
+	if h3Generation {
+		receipt, receiptErr := h.gatewayService.FindCompShareH3Receipt(requestCtx, apiKey, body, h3IdempotencyID(c))
+		if receiptErr != nil {
+			if errors.Is(receiptErr, service.ErrUsageBillingRequestConflict) {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", receiptErr.Error())
+				return
+			}
+			reqLog.Warn("grok_media.h3_receipt_lookup_failed", zap.Error(receiptErr))
+		} else if receipt != nil {
+			if (receipt.Dispatched || receipt.Settled) && !receipt.NeedsSubmissionVerification() {
+				writeH3Replay(c, receipt)
+				return
+			}
+			replayRequestID = receipt.RequestID
+		}
+	}
+	writeH3Exhausted := func() bool {
+		if h3Failover != nil {
+			h3Failover.WriteResponse(c)
+			return true
+		}
+		if ineligible, ok := c.Get(h3IneligibleContextKey); ok {
+			if cause, ok := ineligible.(error); ok {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", cause.Error())
+				return true
+			}
+		}
+		return false
+	}
+
 	for {
 		if failoverClientGone(c) {
 			return
 		}
 		var selection *service.AccountSelectionResult
 		var scheduleDecision service.OpenAIAccountScheduleDecision
-		if endpoint.IsVideoLookupRequest() {
-			selection, err = h.gatewayService.SelectGrokMediaVideoLookupAccount(requestCtx, apiKey.GroupID, requestID, subject.UserID, apiKey.ID)
+		if endpoint.IsVideoLookupRequest() || replayRequestID != "" {
+			lookupID := requestID
+			if replayRequestID != "" {
+				lookupID = replayRequestID
+			}
+			selection, err = h.gatewayService.SelectGrokMediaVideoLookupAccount(requestCtx, apiKey.GroupID, lookupID, subject.UserID, apiKey.ID)
 			scheduleDecision.Layer = "video_owner_binding"
 			if err != nil {
-				if errors.Is(err, service.ErrGrokVideoBindingNotFound) {
+				if errors.Is(err, service.ErrGrokVideoBindingNotFound) && replayRequestID == "" {
 					h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
 				} else {
 					c.Header("Retry-After", "15")
@@ -254,13 +293,26 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				return
 			}
 		} else {
+			excluded := failedAccountIDs
+			if h3Generation {
+				// 严格按账号优先级选：只让最高优先级那一档参与，选不出再放开。
+				if lower, _ := h.gatewayService.H3AccountTiers(requestCtx, apiKey.GroupID, failedAccountIDs); len(lower) > 0 {
+					excluded = make(map[int64]struct{}, len(failedAccountIDs)+len(lower))
+					for id := range failedAccountIDs {
+						excluded[id] = struct{}{}
+					}
+					for id := range lower {
+						excluded[id] = struct{}{}
+					}
+				}
+			}
 			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
 				requestCtx,
 				apiKey.GroupID,
 				"",
 				sessionHash,
 				routingModel,
-				failedAccountIDs,
+				excluded,
 				service.OpenAIUpstreamTransportHTTPSSE,
 				requiredCapability,
 				false,
@@ -268,10 +320,29 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				false,
 				mediaPlatform,
 			)
+			if (err != nil || selection == nil || selection.Account == nil) && len(excluded) > len(failedAccountIDs) {
+				selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
+					requestCtx,
+					apiKey.GroupID,
+					"",
+					sessionHash,
+					routingModel,
+					failedAccountIDs,
+					service.OpenAIUpstreamTransportHTTPSSE,
+					requiredCapability,
+					false,
+					false,
+					false,
+					mediaPlatform,
+				)
+			}
 		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("grok_media.account_select_aborted_client_disconnected", zap.Error(err))
+				return
+			}
+			if writeH3Exhausted() {
 				return
 			}
 			reqLog.Warn("grok_media.account_select_failed",
@@ -300,6 +371,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if writeH3Exhausted() {
+				return
+			}
 			if endpoint.RequiresMediaGenerationCapability() {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, unavailableCode, unavailableMessage)
@@ -323,14 +397,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
-		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && !account.IsCompShareH3Account() {
+		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && !account.IsH3VideoAccount() {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
 			failedAccountIDs[account.ID] = struct{}{}
 			continue
 		}
-		if endpoint.RequiresMediaGenerationCapability() && !account.IsArkVideoAccount() && !account.IsCompShareH3Account() {
+		if endpoint.RequiresMediaGenerationCapability() && !account.IsArkVideoAccount() && !account.IsH3VideoAccount() {
 			eligible, eligibilityReason, eligibilityErr := h.ensureGrokMediaAccountEligibility(requestCtx, account)
 			if !eligible {
 				mediaEligibilityRejected = true
@@ -369,10 +443,27 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			}
 			return
 		}
-		if account.IsCompShareH3Account() {
+		if account.IsH3VideoAccount() {
 			ready := true
 			if endpoint == service.GrokMediaEndpointVideosGenerations {
-				ready = h.prepareCompShareH3(c, apiKey, account, body)
+				// 还有别的 H3 账号可接力时，上游明确拒单会整笔释放预留并换账号；没有时按原行为立即拒绝。
+				exclude := make(map[int64]struct{}, len(failedAccountIDs)+1)
+				for id := range failedAccountIDs {
+					exclude[id] = struct{}{}
+				}
+				exclude[account.ID] = struct{}{}
+				_, others := h.gatewayService.H3AccountTiers(requestCtx, apiKey.GroupID, exclude)
+				c.Set(service.H3FailoverAllowedKey, others > 0)
+				switch h.prepareCompShareH3(c, apiKey, account, body) {
+				case h3PrepareNextAccount:
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					failedAccountIDs[account.ID] = struct{}{}
+					continue
+				case h3PrepareResponded:
+					ready = false
+				}
 			} else if endpoint.IsVideoLookupRequest() {
 				snap, lookupErr := h.gatewayService.GetCompShareH3(requestCtx, requestID, subject.UserID, apiKey.ID)
 				if lookupErr != nil || snap == nil || snap.AccountID != account.ID {
@@ -397,7 +488,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					accountReleaseFunc()
 				}
 			}()
-			if account.IsCompShareH3Account() && h.apiKeyService != nil {
+			if account.IsH3VideoAccount() && h.apiKeyService != nil {
 				defer h.apiKeyService.InvalidateAuthCacheByKey(context.WithoutCancel(requestCtx), apiKey.Key)
 			}
 			return h.gatewayService.ForwardGrokMedia(requestCtx, c, account, endpoint, requestID, body, contentType)
@@ -415,6 +506,19 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 
 		if err != nil {
+			var submissionFailover *service.H3SubmissionFailoverError
+			if errors.As(err, &submissionFailover) {
+				// 上游明确没有建单且预留已整笔释放：记账号失败，换另一家上游重新预留。
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, grokMediaScheduleModel(account, routingModel, nil), false, nil)
+				failedAccountIDs[account.ID] = struct{}{}
+				h3Failover = submissionFailover
+				reqLog.Warn("grok_media.h3_submission_failover",
+					zap.Int64("account_id", account.ID),
+					zap.String("vendor", submissionFailover.Vendor),
+					zap.Int("upstream_status", submissionFailover.Status),
+				)
+				continue
+			}
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				if failoverClientGone(c) {
@@ -527,7 +631,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				)
 			}
 		}
-		if shouldRecordGrokMediaUsage(endpoint, requestModel) && !account.IsCompShareH3Account() {
+		if shouldRecordGrokMediaUsage(endpoint, requestModel) && !account.IsH3VideoAccount() {
 			recordGrokMediaUsage(c, h, reqLog, apiKey, subject, subscription, account, result, requestModel, body, requestID)
 		}
 		reqLog.Debug("grok_media.request_completed",
