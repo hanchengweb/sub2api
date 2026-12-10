@@ -18,6 +18,23 @@ import (
 	"github.com/lib/pq"
 )
 
+// OpenEntWithoutMigrations 只打开数据库连接，不应用迁移、不补系统密钥、不补默认分组。
+// 给一次性运维命令用：它们不能因为启动而改动库结构或配置，库结构落后于代码时应当直接报错而不是顺手迁移。
+// 调用者负责关闭返回的 ent.Client。
+func OpenEntWithoutMigrations(cfg *config.Config) (*ent.Client, *sql.DB, error) {
+	if err := timezone.Init(cfg.Timezone); err != nil {
+		return nil, nil, err
+	}
+	drv, err := entsql.Open(dialect.Postgres, cfg.Database.DSNWithTimezone(cfg.Timezone))
+	if err != nil {
+		return nil, nil, err
+	}
+	// 一次性命令只需要极少连接，不沿用网关的池配置。
+	drv.DB().SetMaxOpenConns(2)
+	drv.DB().SetMaxIdleConns(1)
+	return ent.NewClient(ent.Driver(drv)), drv.DB(), nil
+}
+
 // InitEnt 初始化 Ent ORM 客户端并返回客户端实例和底层的 *sql.DB。
 //
 // 该函数执行以下操作：
