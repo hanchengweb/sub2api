@@ -22,3 +22,26 @@ The frozen `media_quota_request_id` marks new organization-quota receipts; respo
 Rolling back this change requires no schema rollback. Keep the previous image and the H3 routing/price snapshot. First let every new marked H3 request reach terminal settlement; an older application cannot settle their seconds. Do not roll back over unsettled marked requests or restore the database.
 
 As with existing video refunds, an independently configured `user_platform_quotas` Grok spending limit conservatively retains gross reserved usage after a refund. Balance, API-key quota, account quota and usage-log amounts settle to the net delivered price. No media-quota grant is created or increased.
+
+## Business errors inside an HTTP 2xx body
+
+CompShare documents that a business error keeps the backend response and that "HTTP 200 with a non-zero `RetCode` also means the request failed" (general video API, error handling). Production shape (2026-12-10): `{"RetCode":226639,"Message":"空间已满，请删除部分素材或成片后重试","request_uuid":"..."}` with no task id. H3 has no published `RetCode` table.
+
+**Submit.** A submission is "definitely not created" only when both hold: status 2xx, a numeric non-zero `RetCode` (integer, not a string or fraction), and no task reference anywhere in the body (`task`, `task_id`, `task_ids`, `id`, any non-empty value, at any depth). Then the reservation is released in full (`submission_failover` when another H3 account exists, otherwise `submission_rejected`, both release balance and organization video seconds), the order is re-reserved on the next account, and with nobody left the user gets HTTP 503 `h3_upstream_unavailable` with a fixed Chinese message that names no vendor and echoes no vendor text. Anything else keeps the old behavior: no refund, no failover, the original request id is queried later (2xx with neither code nor task id, broken JSON, a malformed task id, a non-zero code that still carries a task id).
+
+**Query and download.** A non-zero `RetCode` on a status query (the H3 document's own `8039 job not found` form) never marks the task failed and never refunds; the task stays reserved and queryable. Only the task's own `status` settles it.
+
+| RetCode | Class | Failover | Account parked | Basis |
+| --- | --- | --- | --- | --- |
+| 226639 | space full | yes | 10 min, `grok h3 storage full` | production observation |
+| 226601, 226602, 226606 | account state (arrears, expired, not verified) | yes | 30 min, `grok h3 account restricted` | CompShare GPU error-code page, inferred for H3 |
+| 226604 | capacity / rate limit | yes | no | same page, inferred |
+| anything else | unclassified | no | no | conservative: refund, but a code we cannot classify may be moderation or parameters, and sending it to another vendor would repeat it; parking could stop the only H3 path |
+
+Content moderation and parameter classes do not fail over. No CompShare `RetCode` is known for them yet; add a line to `compShareH3RetCodes` and the policy table in `service/h3_business_error.go` when one shows up in the ops error log.
+
+**Parking** reuses the existing account-exception mechanism (`tempUnscheduleGrok`: persisted temp-unschedulable plus the in-memory runtime block). A parked H3 account takes no new orders but keeps serving status queries, settlement and downloads of existing tasks. Manually disabled, errored, non-H3 accounts and credential-failure pauses keep the old rule. Parking is not a credential failure; the pause lapses on its own.
+
+**Evidence.** Every H3 submit or query failure and every unrecognised response writes a structured log line (`h3.upstream_evidence`) and an ops upstream-error event with the HTTP status, the vendor code, the vendor request id (`request_uuid` or response header) and a redacted body capped at 1 KB. Account keys, Authorization values, signed links, the user's prompt and reference image or audio addresses are removed even when the vendor echoes them.
+
+**Both vendors unavailable.** A new H3 order with no schedulable account gets the unchanged error code `grok_media_no_eligible_account` with the message "视频生成暂时不可用，未扣积分，请稍后再试。" No reservation is made.

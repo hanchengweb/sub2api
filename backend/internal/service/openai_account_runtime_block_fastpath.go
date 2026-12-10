@@ -185,7 +185,9 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *Account, un
 	_, readsAllowed := s.openaiAccountRuntimeVideoReadAllowed.Load(account.ID)
 	// Even a shorter credential/manual block must revoke the read exception.
 	// A later transient failure cannot weaken a still-active restrictive block.
-	if reason == "grok upstream temporary error" && (!previousUntil.After(now) || readsAllowed) {
+	// H3 账号因余额、空间、账号状态下线时对方仍然可达：已有任务的读取同样放行。
+	keepsReads := reason == "grok upstream temporary error" || (h3ParkReasonAllowsReads(reason) && account.IsH3VideoAccount())
+	if keepsReads && (!previousUntil.After(now) || readsAllowed) {
 		s.openaiAccountRuntimeVideoReadAllowed.Store(account.ID, true)
 	} else {
 		s.openaiAccountRuntimeVideoReadAllowed.Delete(account.ID)

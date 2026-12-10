@@ -238,6 +238,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	// H3 有两家上游（CompShare、秘塔）：同一幂等键的重放必须回到原账号；
 	// 明确未建单的拒绝可以换另一家，换之前预留已整笔释放。
 	h3Generation := endpoint == service.GrokMediaEndpointVideosGenerations && service.IsCompShareH3Model(requestModel)
+	if h3Generation {
+		// 两家上游都不可用时，用户看到的是明确的中文提示；错误码不变。此时没有预留，不扣积分。
+		unavailableMessage = "视频生成暂时不可用，未扣积分，请稍后再试。"
+	}
 	replayRequestID := ""
 	var h3Failover *service.H3SubmissionFailoverError
 	if h3Generation {
@@ -516,6 +520,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					zap.Int64("account_id", account.ID),
 					zap.String("vendor", submissionFailover.Vendor),
 					zap.Int("upstream_status", submissionFailover.Status),
+					zap.String("category", submissionFailover.Category),
+					zap.Int("vendor_http_status", submissionFailover.UpstreamStatus),
+					zap.String("vendor_code", submissionFailover.UpstreamCode),
+					zap.String("vendor_request_id", submissionFailover.UpstreamRequestID),
 				)
 				continue
 			}

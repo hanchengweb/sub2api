@@ -543,8 +543,10 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify && a.IsMetasoH3Account() && isH3PreSendTransportError(err) {
 			s.tempUnscheduleGrok(ctx, a, 2*time.Minute, "grok upstream temporary error")
 			setOpsUpstreamError(c, 0, "Metaso connection failed before the request was sent", "")
+			s.recordH3UpstreamEvidence(c, a, snap, endpoint, 0, nil, []byte(err.Error()), "connection_failed_before_send")
 			return nil, s.rejectH3Submission(ctx, c, a, snap, 0, h3SubmissionFailover)
 		}
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, 0, nil, []byte(err.Error()), "transport_error")
 		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
 		return nil, err
 	}
@@ -558,10 +560,15 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify {
 			outcome = h3ClassifySubmission(a, resp.StatusCode)
 		}
+		evidenceReason := "http_error_unknown_outcome"
+		if outcome != h3SubmissionUnknown {
+			evidenceReason = "http_error_no_task"
+		}
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, evidenceReason)
 		if a.IsMetasoH3Account() {
 			// 复用网关现有的账号异常机制：401/402/403/5xx 会临时下线账号并写入运维错误日志，
 			// 余额不足（402）因此会在后台账号列表与 ops 错误里可见。429 只是并发占满，不下线账号。
-			setOpsUpstreamError(c, resp.StatusCode, h3UpstreamErrorMessage(raw), "")
+			// 运维错误记录里的上游状态、错误码与脱敏原文已由 recordH3UpstreamEvidence 写入。
 			switch resp.StatusCode {
 			case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
 				s.handleGrokAccountUpstreamError(ctx, a, resp.StatusCode, resp.Header, raw)
@@ -581,13 +588,24 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		return nil, fmt.Errorf("CompShare HTTP %d", resp.StatusCode)
 	}
 	if !gjson.ValidBytes(raw) {
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "invalid_json")
 		return nil, errors.New("invalid CompShare response")
+	}
+	// HTTP 2xx 但正文是业务错误：提交时判定为明确没建单（需要「错误码非零且没有任何任务号」同时成立）；
+	// 查询时只留证据，绝不据此判任务失败或退款。重放校验（Verify）里结果仍按不明处理。
+	if biz := h3ParseBusinessError(a, resp.StatusCode, raw); biz != nil {
+		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify {
+			return nil, s.rejectH3BusinessError(ctx, c, a, snap, resp, raw, biz)
+		}
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "business_error_outcome_unknown")
+		return nil, errors.New("H3 upstream returned a business error; task state is unchanged")
 	}
 	taskID := gjson.GetBytes(raw, "task.id").String()
 	if taskID == "" {
 		taskID = gjson.GetBytes(raw, "task_id").String()
 	}
 	if !arkVideoTaskID.MatchString(taskID) || (endpoint != GrokMediaEndpointVideosGenerations && taskID != snap.TaskID) {
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "task_receipt_mismatch")
 		return nil, errors.New("CompShare task receipt mismatch")
 	}
 	if endpoint == GrokMediaEndpointVideosGenerations {
@@ -602,6 +620,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	if status == "succeeded" {
 		if _, err := h3ContentURL(a, raw); err != nil {
+			s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "unsupported_content_url")
 			return nil, err
 		}
 	}
@@ -609,6 +628,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	outputSeconds := gjson.GetBytes(raw, "task.usage.output_seconds")
 	seconds := outputSeconds.Float()
 	if status == "succeeded" && outputSeconds.Type != gjson.Number {
+		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "missing_output_seconds")
 		return nil, errors.New("H3 terminal usage requires a numeric output_seconds receipt")
 	}
 	switch status {
