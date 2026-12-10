@@ -73,6 +73,10 @@ func h3QueryPendingReview(snap *CompShareH3Snapshot) (bool, time.Duration) {
 // answerH3QueryUnresolved 写出「处理中」或「待核」响应，并返回 ErrH3QueryUnresolved。
 // 不写结算、不改预留、不退款；requestedID 是客户端查询用的那个编号，原样回到 id 与 request_id。
 func (s *OpenAIGatewayService) answerH3QueryUnresolved(c *gin.Context, a *Account, snap *CompShareH3Snapshot, requestedID, reason string, cause error) error {
+	if c.Writer.Written() {
+		// 响应已经写出（别处先写了）：不再追加第二段 JSON，只把失败交回调用方记账。
+		return errors.Join(ErrH3QueryUnresolved, cause)
+	}
 	pending, age := h3QueryPendingReview(snap)
 	body := gin.H{
 		"id":           requestedID,
@@ -109,6 +113,9 @@ func (s *OpenAIGatewayService) answerH3QueryUnresolved(c *gin.Context, a *Accoun
 
 // answerH3ContentUnavailable 把下载前的状态核对遇到的短暂故障回成可重试的 503，不落终态、不结算。
 func answerH3ContentUnavailable(c *gin.Context, cause error) error {
+	if c.Writer.Written() {
+		return errors.Join(ErrH3QueryUnresolved, cause)
+	}
 	c.Header("Retry-After", "5")
 	c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
 		"type":    "video_status_temporarily_unavailable",

@@ -585,7 +585,12 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		}
 		return s.handleGrokMediaErrorResponse(ctx, statusResp, c, account, statusRequestID, "")
 	}
-	statusBody, err := ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, openAITooLargeError)
+	onTooLarge := TooLargeWriter(openAITooLargeError)
+	if account.IsH3VideoAccount() {
+		// H3 的状态核对读到超限正文时由下面回可重试的 503，不在这里先写 502。
+		onTooLarge = nil
+	}
+	statusBody, err := ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, onTooLarge)
 	_ = statusResp.Body.Close()
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())

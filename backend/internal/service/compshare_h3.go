@@ -577,7 +577,12 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	// 状态查询读到超限正文时不在这里写 502，由下面统一回「处理中」，避免一次响应写两段 JSON。
+	onTooLarge := TooLargeWriter(openAITooLargeError)
+	if isStatusQuery {
+		onTooLarge = nil
+	}
+	raw, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, onTooLarge)
 	if err != nil {
 		if isStatusQuery {
 			reason := h3QueryFailureReason(err, reqCtx)

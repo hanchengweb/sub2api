@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -364,4 +366,79 @@ func TestH3DownloadTransientStatusCheckIsRetryableNotPermanent(t *testing.T) {
 			require.Equal(t, "succeeded", f.receipts.status[receipts[0].RequestID], "the finished task is settled once on the first successful download")
 		})
 	}
+}
+
+// 线路名的任务（回执里有 line）查询挂起：同样回「处理中」，编号、模型名和计费都不变；
+// 恢复后照常出片，只结算一次，用量记录里仍是线路名。
+func TestH3LineTaskQueryHangKeepsIDModelAndBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, line string
+	}{
+		{"CompShare line", lineCompShareBody, service.H3LineCompShareModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := captureH3Usage(t)
+			f := newH3LineFixture(t, 2, 1)
+			defer f.cleanup()
+			require.Equal(t, http.StatusOK, f.post("line-hang", tc.body).Code)
+			receipts := f.receipts.receipts()
+			require.Len(t, receipts, 1)
+			snap := receipts[0]
+			requestID := snap.RequestID
+			require.Equal(t, tc.line, snap.Line)
+			require.Equal(t, h3CompShareTask, f.receipts.tasks[requestID])
+			reserved := snap.Credits
+			require.Len(t, usage(), 1)
+			f.upstream.doStatus = h3Hang
+
+			started := time.Now()
+			recorder := f.get(h3CompShareTask)
+
+			require.Less(t, time.Since(started), 12*time.Second)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			requireH3Running(t, recorder.Body.String(), h3CompShareTask)
+			require.Equal(t, snap.BillingMode(), gjson.Get(recorder.Body.String(), "billing_mode").String(), "billing mode is unchanged")
+			f.requireUntouched(t, requestID)
+			require.Equal(t, reserved, f.receipts.receipts()[0].Credits, "the reservation is untouched")
+			require.Equal(t, tc.line, f.receipts.receipts()[0].Line)
+			logs := usage()
+			require.Len(t, logs, 1, "a transient query writes no usage")
+			require.Equal(t, tc.line, logs[0].Model)
+
+			f.upstream.doStatus = nil
+			f.upstream.status = func(string, string) (int, string) { return 200, h3SucceededCompShare }
+			done := f.get(h3CompShareTask)
+			require.Equal(t, http.StatusOK, done.Code, done.Body.String())
+			require.Equal(t, "succeeded", gjson.Get(done.Body.String(), "status").String())
+			refund := f.receipts.refunds[requestID]
+			require.InDelta(t, reserved/2, refund, 1e-9, "2 of 4 seconds used")
+			require.Equal(t, http.StatusOK, f.get(h3CompShareTask).Code)
+			require.Equal(t, refund, f.receipts.refunds[requestID], "settled once")
+			logs = usage()
+			require.Len(t, logs, 1)
+			require.Equal(t, tc.line, logs[0].Model, "the model name is still the line")
+		})
+	}
+}
+
+// 上游正文超过读取上限：这一次回的是一整段 JSON（处理中 / 可重试的 503），不会在已写出的响应后面再拼第二段。
+func TestH3QueryAndDownloadOversizedBodyWritesOneResponse(t *testing.T) {
+	f := newH3Fixture(t, 2, 1)
+	defer f.cleanup()
+	taskID, requestID := h3Submitted(t, f, "job-big")
+	f.cfg.Gateway.UpstreamResponseReadMaxBytes = 32
+	f.upstream.doStatus = func(*http.Request) (*http.Response, error) { return h3JSONResponse(200, h3SucceededCompShare) }
+
+	status := f.get(taskID)
+	require.Equal(t, http.StatusOK, status.Code, status.Body.String())
+	var one map[string]any
+	require.NoError(t, json.Unmarshal(status.Body.Bytes(), &one), "exactly one JSON document: "+status.Body.String())
+	requireH3Running(t, status.Body.String(), taskID)
+	f.requireUntouched(t, requestID)
+
+	download := f.download(taskID)
+	require.Equal(t, http.StatusServiceUnavailable, download.Code, download.Body.String())
+	require.NoError(t, json.Unmarshal(download.Body.Bytes(), &one), "exactly one JSON document: "+download.Body.String())
+	require.NotEmpty(t, download.Header().Get("Retry-After"))
+	f.requireUntouched(t, requestID)
 }
