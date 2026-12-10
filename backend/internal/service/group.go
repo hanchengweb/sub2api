@@ -157,8 +157,8 @@ func (g *Group) VideoModelPricesFor(model string) *VideoPriceConfig {
 	if g == nil || len(g.VideoModelPrices) == 0 {
 		return nil
 	}
-	byResolution, ok := g.VideoModelPrices[strings.TrimSpace(model)]
-	if !ok || len(byResolution) == 0 {
+	byResolution, ok := g.videoModelPriceRow(model)
+	if !ok {
 		return nil
 	}
 	pick := func(res string) *float64 {
@@ -203,6 +203,25 @@ func (g *Group) VideoModelPricesFor(model string) *VideoPriceConfig {
 	return cfg
 }
 
+// videoModelPriceRow 取该模型配的分辨率价目行。H3 线路名（MiniMax-H3-CompShare / -Metaso）
+// 自己没配价时回落读规范名 MiniMax-H3 那一行：两条线路与旧名同价，后台只维护一份；
+// 将来哪条线路要单独定价，给它的名字配一行即可，不用改代码。
+func (g *Group) videoModelPriceRow(model string) (map[string]float64, bool) {
+	if g == nil || len(g.VideoModelPrices) == 0 {
+		return nil, false
+	}
+	model = strings.TrimSpace(model)
+	if row, ok := g.VideoModelPrices[model]; ok && len(row) > 0 {
+		return row, true
+	}
+	if IsH3LineModel(model) {
+		if row, ok := g.VideoModelPrices[CompShareH3Model]; ok && len(row) > 0 {
+			return row, true
+		}
+	}
+	return nil, false
+}
+
 // GetVideoModelPrice 取该模型在该分辨率下的每秒单价；没配返回 nil。
 //
 // 比 GetVideoPrice 优先：video_price_* 三列是全分组一个价，配了它就把所有
@@ -211,8 +230,8 @@ func (g *Group) GetVideoModelPrice(model, resolution string) *float64 {
 	if g == nil || len(g.VideoModelPrices) == 0 {
 		return nil
 	}
-	byResolution, ok := g.VideoModelPrices[strings.TrimSpace(model)]
-	if !ok || len(byResolution) == 0 {
+	byResolution, ok := g.videoModelPriceRow(model)
+	if !ok {
 		return nil
 	}
 	if price, ok := byResolution[NormalizeVideoBillingResolutionForModel(model, resolution)]; ok {

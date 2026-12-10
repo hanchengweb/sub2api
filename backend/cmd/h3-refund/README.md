@@ -74,10 +74,12 @@ docker compose exec -T redis sh -c 'redis-cli DEL billing:balance:<user_id> apik
 
 ## 在生产跑一次（不重启网关、不发版、凭据不出服务器）
 
-下面的路径、服务名按仓库里的 `deploy/docker-compose.yml` 写，**没有在生产上验证过**，到服务器上先核对 compose 目录与服务名 `sub2api`。
+**已在生产验证的路径（2026-12-10，25 笔冻结预留的那次）**：`docker cp` 把二进制和清单放进正在运行的网关容器，再用 `docker exec` 以网关进程同一个用户执行。
+不用 `docker compose run`：生产的 `sub2api` 服务在 compose 里写死了固定 IP（172.22.0.4 / 172.31.0.3 / 172.21.0.2），被在跑的网关占着，
+`compose run` 起一次性容器会报 `failed to set up container networking: Address already in use`（失败发生在启动前，不留容器）。
+这条路径不重启任何容器，凭据只在容器里；代价是在网关容器里多占一个短进程、留下一个临时目录，用完必须删。
 
-方式：用网关同一个 compose 服务起一个一次性容器，覆盖入口为这个二进制。`docker compose run` 会带上该服务的环境变量、网络和数据卷，
-凭据只在服务器上、只在容器里；`--no-deps` 不会动 postgres/redis，也不会重启已在运行的网关容器；容器退出即删除。
+下面以容器名 `sub2api`、容器内用户 `1000:1000`（与网关进程一致，用 `docker exec sub2api id` 与 `docker top sub2api` 核对）为例；换环境先核对这两项。
 
 1. 构建（任意有 Go 的机器；产物是静态二进制，不含凭据）：
 
@@ -87,44 +89,47 @@ docker compose exec -T redis sh -c 'redis-cli DEL billing:balance:<user_id> apik
    sha256sum h3-refund
    ```
 
-2. 把 `h3-refund` 与清单文件传到服务器，例如 `/opt/h3-refund/`，在服务器上再核对一次 `sha256sum`，并 `chmod 0555 h3-refund`。清单里只有单号、编号和数字。
+2. 把 `h3-refund` 与清单文件传到服务器，例如 `/opt/h3-refund/`，在服务器上再核对一次 `sha256sum`。清单里只有单号、编号和数字。
 
-3. 空跑（不写任何东西）。先核对开头的「清单」一行：笔数与两侧合计要和制作清单的人给的数字一致：
+3. 放进网关容器并核对哈希（目录名带提交号，避免与别的临时文件混在一起）：
 
    ```sh
-   cd <compose 目录>
-   docker compose run --rm --no-deps -T \
-     -v /opt/h3-refund/h3-refund:/h3-refund:ro \
-     -v /opt/h3-refund/list.csv:/list.csv:ro \
-     --entrypoint /h3-refund sub2api --file /list.csv
+   D=/tmp/h3-refund-<提交号前 9 位>
+   docker exec -u 1000:1000 sub2api mkdir -m 0700 "$D"
+   docker cp /opt/h3-refund/h3-refund sub2api:$D/h3-refund
+   docker cp /opt/h3-refund/list.csv  sub2api:$D/list.csv
+   docker exec -u 1000:1000 sub2api sh -c "chmod 0500 $D/h3-refund && sha256sum $D/h3-refund"
+   ```
+
+   容器里的哈希要与服务器上、构建机上的三处一致。`docker cp` 进去的文件属主可能是 root，读不到就 `docker exec -u 0 sub2api chown -R 1000:1000 "$D"`。
+
+4. 空跑（不写任何东西）。先核对开头的「清单」一行：笔数与两侧合计要和制作清单的人给的数字一致：
+
+   ```sh
+   docker exec -u 1000:1000 sub2api "$D/h3-refund" --file "$D/list.csv"
    ```
 
    期望：`redis ping=ok`；全部为「将退款」；退出码 0；两侧合计与清单一致。出现「不符，跳过」先查原因，不要硬退。
 
-4. 先退自己的测试单（清单里 `org_quota_reserved=f` 的那一行）：
+5. 先退自己的测试单，把它的单号直接写进 `--only`（不要从清单里用 awk 按位置抠：清单可以有多余的列，按「最后一列」或固定列号取会取错）：
 
    ```sh
-   TEST_ID=$(awk -F, 'NR>1 && $NF=="f" {print $2}' /opt/h3-refund/list.csv)
-   docker compose run --rm --no-deps -T \
-     -v /opt/h3-refund/h3-refund:/h3-refund:ro -v /opt/h3-refund/list.csv:/list.csv:ro \
-     --entrypoint /h3-refund sub2api --file /list.csv --only "$TEST_ID" --execute
+   docker exec -u 1000:1000 sub2api "$D/h3-refund" --file "$D/list.csv" --only <测试单的 request_id> --execute
    ```
 
    核对：该笔「已退款」，余额「退前 -> 退后」差值等于该笔积分，退出码 0。再跑一次同样的命令，应打印「已结算，跳过」。
 
-5. 退其余的（去掉 `--only`；刚退过的那笔会显示「已结算，跳过」）：
+6. 退其余的（去掉 `--only`；刚退过的那笔会显示「已结算，跳过」）：
 
    ```sh
-   docker compose run --rm --no-deps -T \
-     -v /opt/h3-refund/h3-refund:/h3-refund:ro -v /opt/h3-refund/list.csv:/list.csv:ro \
-     --entrypoint /h3-refund sub2api --file /list.csv --execute
+   docker exec -u 1000:1000 sub2api "$D/h3-refund" --file "$D/list.csv" --execute
    ```
 
-6. 读回核对（只读）。再空跑一遍，期望全部「已结算，跳过」、退出码 0。数据库侧：
+7. 读回核对（只读）。再空跑一遍，期望全部「已结算，跳过」、退出码 0。数据库侧（容器名按生产实际，生产是 `sub2api-postgres`、`sub2api-redis`）：
 
    ```sh
-   IDS=$(tail -n +2 /opt/h3-refund/list.csv | cut -d, -f2 | sed "s/.*/'&'/" | paste -sd, -)
-   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<SQL
+   IDS=$(awk -F, 'NR==1{for(i=1;i<=NF;i++)c[$i]=i;next}{printf "%s'"'"'%s'"'"'", (n++?",":""), $c["request_id"]}' /opt/h3-refund/list.csv)
+   docker exec -i sub2api-postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<SQL
    -- 回执：笔数、已按 submission_rejected 结算的笔数、退回积分合计（应等于清单合计）
    SELECT count(*) AS orders,
           count(*) FILTER (WHERE settled_at IS NOT NULL AND settled_status='submission_rejected') AS refunded_orders,
@@ -143,13 +148,25 @@ docker compose exec -T redis sh -c 'redis-cli DEL billing:balance:<user_id> apik
 
    ```sh
    # 订阅失效广播的网关进程数，应大于 0（等于在跑的网关实例数）
-   docker compose exec -T redis sh -c 'redis-cli PUBSUB NUMSUB auth:cache:invalidate'
+   docker exec sub2api-redis sh -c 'redis-cli PUBSUB NUMSUB auth:cache:invalidate'
    # 退款用户的余额与密钥限速缓存：刚清完应为 0（已被网关新流量重新写入时，值应与数据库一致）
-   docker compose exec -T redis sh -c 'redis-cli EXISTS billing:balance:<user_id> apikey:rate:<api_key_id>'
+   docker exec sub2api-redis sh -c 'redis-cli EXISTS billing:balance:<user_id> apikey:rate:<api_key_id>'
    ```
 
-备用路径（`docker compose run` 不可用时）：把二进制 `docker cp` 进运行中的网关容器，再 `docker exec` 执行。它同样不重启网关，凭据同样不出容器，
-但会在网关容器里多占一个短进程，并在容器里留下一个文件，用完要删。
+   （redis 需要密码时按生产的写法补 `-a`，不要把密码写进命令历史或日志。）
+
+8. 清理：删掉容器里的临时目录，并确认没有残留进程：
+
+   ```sh
+   docker exec -u 1000:1000 sub2api rm -rf "$D"
+   docker exec sub2api ls /tmp | grep h3-refund || echo clean
+   ```
+
+   服务器上的 `/opt/h3-refund/`（二进制、清单、输出）按保留要求另行处理，不在这里自动删。
+
+`docker compose run` 只在服务没有固定 IP 的环境里可用（例如本地或测试环境）：
+`docker compose run --rm --no-deps -T -v <h3-refund>:/h3-refund:ro -v <list.csv>:/list.csv:ro --entrypoint /h3-refund sub2api --file /list.csv`。
+生产不要用。
 
 ## 回滚
 

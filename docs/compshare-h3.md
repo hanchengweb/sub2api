@@ -45,3 +45,5 @@ Content moderation and parameter classes do not fail over. No CompShare `RetCode
 **Evidence.** Every H3 submit or query failure and every unrecognised response writes a structured log line (`h3.upstream_evidence`) and an ops upstream-error event with the HTTP status, the vendor code, the vendor request id (`request_uuid` or response header) and a redacted body capped at 1 KB. Account keys, Authorization values, signed links, the user's prompt and reference image or audio addresses are removed even when the vendor echoes them.
 
 **Both vendors unavailable.** A new H3 order with no schedulable account gets the unchanged error code `grok_media_no_eligible_account` with the message "视频生成暂时不可用，未扣积分，请稍后再试。" No reservation is made.
+
+**Lines.** `MiniMax-H3-CompShare` and `MiniMax-H3-Metaso` pin a request to one vendor (same canonical upstream request, price snapshot, settlement and refunds as `MiniMax-H3`). Routing, pausing one vendor with the account `model_mapping`, per-line specs and idempotency rules are in `docs/metaso-h3.md` ("Lines").

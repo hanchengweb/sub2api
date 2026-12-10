@@ -548,6 +548,7 @@ func (s *OpenAIGatewayService) rejectH3BusinessError(ctx context.Context, c *gin
 		RequestID: snap.RequestID, AccountID: a.ID, Vendor: h3Vendor(a), Status: biz.UserStatus, Code: biz.UserCode, Message: biz.UserMessage,
 		Category: string(biz.Category), UpstreamStatus: resp.StatusCode, UpstreamCode: h3VendorCode(raw), UpstreamRequestID: h3VendorRequestID(resp.Header, raw),
 	}
+	rejection.adjustForLine(snap.Line)
 	if failover {
 		return rejection
 	}

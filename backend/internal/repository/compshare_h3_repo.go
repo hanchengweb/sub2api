@@ -28,7 +28,7 @@ func bindCompShareH3Charge(ctx context.Context, tx *sql.Tx, cmd *service.UsageBi
 		}
 		reservation, err := reserveOrganizationMediaQuota(ctx, tx, service.MediaQuotaClaim{
 			UserID: snap.UserID, APIKeyID: snap.APIKeyID, RequestID: snap.RequestID,
-			Digest: snap.PayloadHash, Kind: "video", Model: service.CompShareH3Model, Units: int64(snap.Duration),
+			Digest: snap.PayloadHash, Kind: "video", Model: snap.PublicModel(), Units: int64(snap.Duration),
 		})
 		if err != nil {
 			return err
@@ -192,7 +192,7 @@ func validateCompShareH3QuotaReservation(ctx context.Context, tx *sql.Tx, snap *
 	if err != nil {
 		return err
 	}
-	if keyID != snap.APIKeyID || units != int64(snap.Duration) || kind != "video" || model != service.CompShareH3Model || (dispatch && status != "reserved") {
+	if keyID != snap.APIKeyID || units != int64(snap.Duration) || kind != "video" || model != snap.PublicModel() || (dispatch && status != "reserved") {
 		return service.ErrMediaQuotaConflict
 	}
 	return nil

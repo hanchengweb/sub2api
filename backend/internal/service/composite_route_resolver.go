@@ -49,6 +49,23 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 				Route:          &route,
 			}, nil
 		}
+		// H3 线路名没有自己的路由行时，沿用该分组里 MiniMax-H3 的路由：
+		// 分组/组织授权了 MiniMax-H3，就等于授权了它的两条线路，不需要另配路由行。
+		// 上游模型保持线路名，网关据此只选这条线路的账号。
+		if IsH3LineModel(model) {
+			if route, ok := matchCompositeRoute(routes, CompShareH3Model, endpoint); ok {
+				return CompositeRouteDecision{
+					Matched:        true,
+					Source:         CompositeRouteSourceExplicit,
+					GroupID:        groupID,
+					PublicModel:    model,
+					TargetPlatform: route.TargetPlatform,
+					UpstreamModel:  model,
+					Endpoint:       endpoint,
+					Route:          &route,
+				}, nil
+			}
+		}
 	}
 
 	if platform, ok := DetectModelPlatform(model); ok {

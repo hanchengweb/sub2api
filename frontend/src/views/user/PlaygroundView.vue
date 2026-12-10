@@ -43,7 +43,7 @@
         <div ref="scrollArea" class="pg-messages min-h-0 flex-1 overflow-y-auto px-4 py-5">
           <div v-if="!activeMessages.length" class="flex h-full flex-col items-center justify-center text-center">
             <ModelBrandMark :model="selectedModel" size="lg" class="mb-4" />
-            <h2 class="max-w-full break-words text-xl font-semibold text-gray-900 dark:text-white">{{ selectedModel ? resolveModelLabel(selectedModel) : t('playground.title') }}</h2>
+            <h2 class="max-w-full break-words text-xl font-semibold text-gray-900 dark:text-white">{{ selectedModel ? modelLabel(selectedModel) : t('playground.title') }}</h2>
             <p class="mt-2 text-sm text-gray-500 dark:text-dark-400">{{ t(mode === 'chat' ? 'playground.chatPrompt' : mode === 'image' ? 'playground.imagePrompt' : 'playground.videoPrompt') }}</p>
           </div>
 
@@ -196,7 +196,7 @@
                   @click="modelPickerOpen = !modelPickerOpen"
                 >
                   <ModelBrandMark :model="selectedModel" size="sm" />
-                  <span class="min-w-0 flex-1 truncate">{{ resolveModelLabel(selectedModel) }}</span>
+                  <span class="min-w-0 flex-1 truncate">{{ modelLabel(selectedModel) }}</span>
                   <Icon name="chevronDown" size="xs" class="shrink-0 opacity-50" />
                 </button>
 
@@ -224,7 +224,7 @@
                       <ModelBrandMark :model="m" size="sm" />
                       <!-- 显示版本名，title 保留 ID：用户挑的是「哪一版」，
                            但真要去调接口时得能看到该写的字符串 -->
-                      <span data-testid="model-option-label" class="min-w-0 flex-1 truncate" :title="m">{{ resolveModelLabel(m) }}</span>
+                      <span data-testid="model-option-label" class="min-w-0 flex-1 truncate" :title="m">{{ modelLabel(m) }}</span>
                       <Icon v-if="m === selectedModel" name="check" size="xs" class="shrink-0" />
                     </button>
                   </template>
@@ -298,6 +298,7 @@ import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCredits } from '@/utils/format'
 import { resolveModelVendor } from '@/utils/modelVendor'
 import { resolveModelLabel } from '@/utils/modelDisplayName'
+import { H3_AUTO_LINE_LABEL, H3_MODEL, h3LineOf, h3SpecsOf, isH3Model, isLegacyH3Name } from '@/utils/h3Lines'
 import { BILLING_MODE_TOKEN } from '@/constants/channel'
 
 const { t } = useI18n()
@@ -371,7 +372,7 @@ const H3_RESOLUTIONS = [
   { value: '2k', label: '2K' },
   { value: '4k', label: '4K' }
 ]
-const H3_DURATIONS = Array.from({ length: 27 }, (_, index) => index + 4)
+const H3_MIN_SECONDS = 4
 const H3_ASPECT_OPTIONS = ['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16']
 
 /**
@@ -532,9 +533,13 @@ const supportsQuality = computed(() => {
   return tiers.some((label) => label.includes('·'))
 })
 
-const isH3 = computed(() => mode.value === 'video' && /^minimax-h3(?:-lite)?$/i.test(selectedModel.value))
-const resolutionOptions = computed(() => mode.value === 'video' ? isH3.value ? H3_RESOLUTIONS : VIDEO_RESOLUTIONS : IMAGE_RESOLUTIONS)
-const durationOptions = computed(() => isH3.value ? H3_DURATIONS : VIDEO_DURATIONS)
+const isH3 = computed(() => mode.value === 'video' && isH3Model(selectedModel.value))
+// 两条线路各自支持的规格不同（秘塔没有 4K、最长 15 秒），只列该线路支持的选项。
+const h3Specs = computed(() => h3SpecsOf(selectedModel.value))
+const h3Resolutions = computed(() => H3_RESOLUTIONS.filter((r) => h3Specs.value.resolutions.includes(r.value)))
+const h3Durations = computed(() => Array.from({ length: h3Specs.value.maxSeconds - H3_MIN_SECONDS + 1 }, (_, index) => index + H3_MIN_SECONDS))
+const resolutionOptions = computed(() => mode.value === 'video' ? isH3.value ? h3Resolutions.value : VIDEO_RESOLUTIONS : IMAGE_RESOLUTIONS)
+const durationOptions = computed(() => isH3.value ? h3Durations.value : VIDEO_DURATIONS)
 const aspectOptions = computed(() => isH3.value ? H3_ASPECT_OPTIONS : ASPECT_OPTIONS)
 
 /**
@@ -544,7 +549,8 @@ const aspectOptions = computed(() => isH3.value ? H3_ASPECT_OPTIONS : ASPECT_OPT
  * 改了定价就会对不上。对话模式按 token 计费，发之前算不出来，所以改成报单价。
  */
 const costHint = computed(() => {
-  const entry = pricingByModel.value.get(selectedModel.value)
+  // H3 线路没有自己的价格行时读 MiniMax-H3 那一行：两条线路与旧名同价。
+  const entry = pricingByModel.value.get(selectedModel.value) ?? (h3LineOf(selectedModel.value) ? pricingByModel.value.get(H3_MODEL) : undefined)
   if (!entry) return ''
   const { model: m, rate } = entry
 
@@ -604,7 +610,7 @@ function videoPricePerSecond(m: PlazaModel, res: string): number | null {
   const vp = m.video_pricing
   if (!vp) return null
   // H3 五档分别计费；缺价时不借用相邻档位，避免显示错误预估。
-  if (/^minimax-h3(?:-lite)?$/i.test(m.name)) {
+  if (isH3Model(m.name)) {
     const prices: Record<string, number | null | undefined> = {
       '480p': vp.price_per_second_480p,
       '768p': vp.price_per_second_768p,
@@ -645,11 +651,29 @@ function imagePricePerUnit(m: PlazaModel, res: string, quality: string): number 
   return m.pricing?.per_request_price ?? null
 }
 
-const availableModels = computed(() => {
+/** 当前模式下接口里有的全部模型（含旧名）：恢复会话、按链接选模型都以它为准。 */
+const modeModels = computed(() => {
   if (mode.value === 'image') return imageModels.value
   if (mode.value === 'video') return videoModels.value
   return chatModels.value
 })
+
+/**
+ * 下拉里给用户挑的模型。H3 已经列出优云、秘塔两条线路时不再同时显示旧名 MiniMax-H3
+ * （接口和 /v1/models 里旧名照常保留，老客户端要用）；当前选中的正是旧名时保留它，
+ * 免得会话里记的模型从下拉里消失。
+ */
+const availableModels = computed(() => {
+  const list = modeModels.value
+  if (mode.value !== 'video' || !list.some((m) => h3LineOf(m))) return list
+  return list.filter((m) => !isLegacyH3Name(m) || m === selectedModel.value)
+})
+
+/** 展示名：线路带优云/秘塔；已列出线路时，保留的旧名写成「自动选择线路」。 */
+function modelLabel(m: string): string {
+  if (isLegacyH3Name(m) && modeModels.value.some((x) => h3LineOf(x))) return H3_AUTO_LINE_LABEL
+  return resolveModelLabel(m)
+}
 
 function modeIcon(m: PlaygroundMode): ModeIconName {
   return modes.find((x) => x.value === m)?.icon ?? 'chat'
@@ -758,7 +782,7 @@ function selectConversation(id: string) {
   if (!conv) return
   mode.value = conv.mode
   // 会话记的模型可能已经下架，落不到当前可用列表就退回该模式的第一个。
-  if (conv.model && availableModels.value.includes(conv.model)) selectedModel.value = conv.model
+  if (conv.model && modeModels.value.includes(conv.model)) selectedModel.value = conv.model
   scrollToBottom()
 }
 
@@ -1108,7 +1132,7 @@ async function loadModels() {
     // 只按名字判会漏一大片——kling-v3 / seedance-2 / MiniMax-H3 / veo3.1-fast
     // 名字里都没有 video。而视频模型又没有渠道定价行，billing_mode 也拿不到，
     // 于是既进不了视频桶、也进不了生图桶，最后全掉进「对话」下拉里。
-    if (priced.get(name)?.model?.video_pricing || /video/i.test(name) || /^minimax-h3(?:-lite)?$/i.test(name)) video.push(name)
+    if (priced.get(name)?.model?.video_pricing || /video/i.test(name) || isH3Model(name)) video.push(name)
     else if (mode && mode !== BILLING_MODE_TOKEN) image.push(name)
     else chat.push(name)
   }
@@ -1200,7 +1224,7 @@ onMounted(async () => {
   if (activeConversation.value && !wantedMode) mode.value = activeConversation.value.mode
   await loadModels()
   const wantedModel = String(route.query.model ?? '')
-  if (wantedModel && availableModels.value.includes(wantedModel)) {
+  if (wantedModel && modeModels.value.includes(wantedModel)) {
     selectedModel.value = wantedModel
   }
 
