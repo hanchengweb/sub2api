@@ -139,6 +139,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "request_id is required")
 		return
 	}
+	// H3 线路名（MiniMax-H3-CompShare / -Metaso）：规格不被这条线路支持的请求在提交前就拒绝并说明，
+	// 不预留、不扣积分，也不依赖账号是否在服务。旧名走原流程。
+	h3Line := ""
+	if endpoint == service.GrokMediaEndpointVideosGenerations && service.IsH3LineModel(requestModel) {
+		line, lineErr := service.ValidateH3LineRequest(body)
+		if lineErr != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", lineErr.Error())
+			return
+		}
+		h3Line = line
+	}
 
 	opsModel := requestModel
 	if endpoint.IsImageUploadRequest() {
@@ -242,6 +253,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		// 两家上游都不可用时，用户看到的是明确的中文提示；错误码不变。此时没有预留，不扣积分。
 		unavailableMessage = "视频生成暂时不可用，未扣积分，请稍后再试。"
 	}
+	if h3Line != "" {
+		// 选了某条线路而它没有可用账号：明确说是这条线路，不悄悄换到另一家。此时没有预留，不扣积分。
+		unavailableCode, unavailableMessage = service.H3LineUnavailableCode, service.H3LineUnavailableMessage
+	}
 	replayRequestID := ""
 	var h3Failover *service.H3SubmissionFailoverError
 	if h3Generation {
@@ -298,7 +313,29 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			}
 		} else {
 			excluded := failedAccountIDs
-			if h3Generation {
+			// fallbackExcluded 是第一轮选不出、放开低优先级后仍要排除的账号。
+			// 线路请求在这里永远带着「不属于这条线路的账号」，所以不会落到另一家。
+			fallbackExcluded := failedAccountIDs
+			if h3Line != "" {
+				wrong, lower, _ := h.gatewayService.H3LineCandidates(requestCtx, apiKey.GroupID, failedAccountIDs, h3Line)
+				fallbackExcluded = make(map[int64]struct{}, len(failedAccountIDs)+len(wrong))
+				for id := range failedAccountIDs {
+					fallbackExcluded[id] = struct{}{}
+				}
+				for id := range wrong {
+					fallbackExcluded[id] = struct{}{}
+				}
+				excluded = fallbackExcluded
+				if len(lower) > 0 {
+					excluded = make(map[int64]struct{}, len(fallbackExcluded)+len(lower))
+					for id := range fallbackExcluded {
+						excluded[id] = struct{}{}
+					}
+					for id := range lower {
+						excluded[id] = struct{}{}
+					}
+				}
+			} else if h3Generation {
 				// 严格按账号优先级选：只让最高优先级那一档参与，选不出再放开。
 				if lower, _ := h.gatewayService.H3AccountTiers(requestCtx, apiKey.GroupID, failedAccountIDs); len(lower) > 0 {
 					excluded = make(map[int64]struct{}, len(failedAccountIDs)+len(lower))
@@ -324,14 +361,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				false,
 				mediaPlatform,
 			)
-			if (err != nil || selection == nil || selection.Account == nil) && len(excluded) > len(failedAccountIDs) {
+			if (err != nil || selection == nil || selection.Account == nil) && len(excluded) > len(fallbackExcluded) {
 				selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
 					requestCtx,
 					apiKey.GroupID,
 					"",
 					sessionHash,
 					routingModel,
-					failedAccountIDs,
+					fallbackExcluded,
 					service.OpenAIUpstreamTransportHTTPSSE,
 					requiredCapability,
 					false,
@@ -401,7 +438,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
-		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && !account.IsH3VideoAccount() {
+		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && (!account.IsH3VideoAccount() || (h3Line != "" && !service.H3AccountServesLine(account, h3Line))) {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
@@ -456,7 +493,13 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					exclude[id] = struct{}{}
 				}
 				exclude[account.ID] = struct{}{}
-				_, others := h.gatewayService.H3AccountTiers(requestCtx, apiKey.GroupID, exclude)
+				others := 0
+				if h3Line != "" {
+					// 线路请求只在同一条线路内换账号；线路里没有第二个账号就整笔退款、直接回用户。
+					_, _, others = h.gatewayService.H3LineCandidates(requestCtx, apiKey.GroupID, exclude, h3Line)
+				} else {
+					_, others = h.gatewayService.H3AccountTiers(requestCtx, apiKey.GroupID, exclude)
+				}
 				c.Set(service.H3FailoverAllowedKey, others > 0)
 				switch h.prepareCompShareH3(c, apiKey, account, body) {
 				case h3PrepareNextAccount:

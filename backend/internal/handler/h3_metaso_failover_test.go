@@ -193,7 +193,15 @@ func (h3Users) GetByID(_ context.Context, id int64) (*service.User, error) {
 
 type h3UsageLogs struct{ service.UsageLogRepository }
 
-func (h3UsageLogs) Create(context.Context, *service.UsageLog) (bool, error) { return true, nil }
+// h3UsageLogSink 让线路测试读到写进用量表的那一行；没人设置时什么都不做。测试不并行，用完要清掉。
+var h3UsageLogSink func(*service.UsageLog)
+
+func (h3UsageLogs) Create(_ context.Context, l *service.UsageLog) (bool, error) {
+	if h3UsageLogSink != nil {
+		h3UsageLogSink(l)
+	}
+	return true, nil
+}
 
 type h3Fixture struct {
 	router   *gin.Engine

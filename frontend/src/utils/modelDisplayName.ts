@@ -17,6 +17,8 @@
  * 所以只收录版本号确实有信息量、且变动不频繁的模型；拿不准就不写。
  */
 
+import { h3DisplayName } from './h3Lines'
+
 /** 核实记录：2026-09-11 实测 + 官方文档 api-docs.deepseek.com 价格页「模型版本」栏。 */
 const MODEL_VERSIONS: Record<string, string> = {
   // 两个别名在上游都解析到 deepseek-flash（响应 model 字段实测确认），
@@ -41,5 +43,5 @@ export function resolveModelVersion(model: string): string {
  * 副标题），这个一定给得出一个能显示的名字，用在主标题位置。
  */
 export function resolveModelLabel(model: string): string {
-  return resolveModelVersion(model) || model.trim()
+  return h3DisplayName(model) || resolveModelVersion(model) || model.trim()
 }
