@@ -76,9 +76,11 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoLookupAccount(ctx context.Con
 	if transient {
 		lookup.TempUnschedulableUntil = nil
 	}
-	// 秘塔余额不足（402）只代表不能再接新单，已建任务的状态查询、结算与下载仍要能走原账号，
-	// 否则余额告警期间用户会查不到已付费的任务。
-	if account.IsMetasoH3Account() && account.TempUnschedulableReason == "grok payment required" && account.TempUnschedulableUntil != nil {
+	// H3 账号因余额不足（402）、素材空间满、账号状态下线，只代表不能再接新单，
+	// 已建任务的状态查询、结算与下载仍要能走原账号，否则告警期间用户会查不到已付费的任务。
+	// 进程内的运行时封锁同样放行（见 blockAccountSchedulingLocked），不只是持久化字段。
+	h3Parked := account.IsH3VideoAccount() && h3ParkReasonAllowsReads(account.TempUnschedulableReason) && account.TempUnschedulableUntil != nil
+	if h3Parked {
 		lookup.TempUnschedulableUntil = nil
 	}
 	if !lookup.IsSchedulable() || !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
@@ -89,7 +91,7 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoLookupAccount(ctx context.Con
 	block, _ := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
 	blockedUntil, _ := block.(time.Time)
 	_, readsAllowed := s.openaiAccountRuntimeVideoReadAllowed.Load(account.ID)
-	blocked := time.Now().Before(blockedUntil) && !(transient && readsAllowed)
+	blocked := time.Now().Before(blockedUntil) && !((transient || h3Parked) && readsAllowed)
 	mu.Unlock()
 	if blocked {
 		return nil, ErrNoAvailableAccounts

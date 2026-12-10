@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,12 +18,15 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // 两家 H3 上游的替身：记录每一次到达的请求（主机、路径、幂等键、请求体），
@@ -196,6 +201,51 @@ type h3Fixture struct {
 	receipts *h3ReceiptRepo
 	accounts *grokCredentialHandlerRepo
 	cleanup  func()
+	// 证据：每个请求结束时写进运维错误记录的上游事件，以及结构化日志（slog 与 zap）的全部输出。
+	evidence *h3Evidence
+}
+
+type h3Evidence struct {
+	mu     sync.Mutex
+	events []service.OpsUpstreamErrorEvent
+	slog   bytes.Buffer
+	zap    *observer.ObservedLogs
+}
+
+func (e *h3Evidence) opsEvents() []service.OpsUpstreamErrorEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]service.OpsUpstreamErrorEvent(nil), e.events...)
+}
+
+// allText 把日志与运维事件拼成一段文字，供「不得出现密钥和提示词」类断言使用。
+func (e *h3Evidence) allText() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var b strings.Builder
+	b.WriteString(e.slog.String())
+	for _, entry := range e.zap.All() {
+		b.WriteString(entry.Message)
+		for k, v := range entry.ContextMap() {
+			fmt.Fprintf(&b, " %s=%v", k, v)
+		}
+		b.WriteString("\n")
+	}
+	for _, ev := range e.events {
+		fmt.Fprintf(&b, "%+v\n", ev)
+	}
+	return b.String()
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 const h3MetasoAccountID, h3CompShareAccountID = int64(951), int64(952)
@@ -236,15 +286,34 @@ func newH3Fixture(t *testing.T, metasoPriority, compSharePriority int) *h3Fixtur
 		User:  &service.User{ID: 903, Status: service.StatusActive, Balance: 100000},
 		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1, AllowImageGeneration: true, VideoModelPrices: map[string]map[string]float64{service.CompShareH3Model: prices}},
 	}
+	evidence := &h3Evidence{}
+	core, observed := observer.New(zap.DebugLevel)
+	evidence.zap = observed
+	previousSlog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(lockedWriter{mu: &evidence.mu, w: &evidence.slog}, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
+		c.Request = c.Request.WithContext(logger.IntoContext(c.Request.Context(), zap.New(core)))
 		c.Next()
+		if raw, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
+			if events, ok := raw.([]*service.OpsUpstreamErrorEvent); ok {
+				evidence.mu.Lock()
+				for _, ev := range events {
+					evidence.events = append(evidence.events, *ev)
+				}
+				evidence.mu.Unlock()
+			}
+		}
 	})
 	router.POST("/openai/v1/videos/generations", h.GrokVideoGeneration)
 	router.GET("/openai/v1/videos/:request_id", h.GrokVideoStatus)
-	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, cleanup: billingCache.Stop}
+	router.GET("/openai/v1/videos/:request_id/content", h.GrokVideoContent)
+	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, evidence: evidence, cleanup: func() {
+		slog.SetDefault(previousSlog)
+		billingCache.Stop()
+	}}
 }
 
 func (f *h3Fixture) post(key, body string) *httptest.ResponseRecorder {
@@ -261,6 +330,12 @@ func (f *h3Fixture) post(key, body string) *httptest.ResponseRecorder {
 func (f *h3Fixture) get(id string) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
 	f.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/openai/v1/videos/"+id, nil))
+	return recorder
+}
+
+func (f *h3Fixture) download(id string) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	f.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/openai/v1/videos/"+id+"/content", nil))
 	return recorder
 }
 

@@ -189,6 +189,11 @@ type H3SubmissionFailoverError struct {
 	Status    int
 	Code      string
 	Message   string
+	// 以下只用于日志：HTTP 2xx 里的业务错误分类、对方的 HTTP 状态、对方错误码与请求编号。不回给用户。
+	Category          string
+	UpstreamStatus    int
+	UpstreamCode      string
+	UpstreamRequestID string
 }
 
 func (e *H3SubmissionFailoverError) Error() string {
@@ -235,13 +240,13 @@ func h3SubmissionRejection(a *Account, status int) (httpStatus int, code, messag
 	}
 	switch status {
 	case 400:
-		return 400, "h3_request_rejected", "The upstream rejected the request; the reserved credits were released"
+		return 400, "h3_request_rejected", h3MsgParams
 	case 422:
-		return 422, "h3_content_rejected", "The request was rejected by content review or exceeds upstream limits; the reserved credits were released"
+		return 422, "h3_content_rejected", h3MsgContent
 	case 429:
-		return 429, "h3_upstream_busy", "The video upstream is busy; the reserved credits were released, retry later"
+		return 429, "h3_upstream_busy", h3MsgBusy
 	default:
-		return 503, "h3_upstream_unavailable", "The video upstream is temporarily unavailable; the reserved credits were released"
+		return 503, "h3_upstream_unavailable", h3MsgUnavailable
 	}
 }
 
@@ -288,9 +293,4 @@ func (s *OpenAIGatewayService) H3AccountTiers(ctx context.Context, groupID *int6
 		}
 	}
 	return lower, available
-}
-
-// 适配 net/http 的响应头，避免在日志里带出密钥：只取状态码与上游错误信息。
-func h3UpstreamErrorMessage(raw []byte) string {
-	return strings.TrimSpace(extractUpstreamErrorMessage(raw))
 }

@@ -577,6 +577,12 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	}
 	if account.IsH3VideoAccount() {
 		if gjson.GetBytes(statusBody, "task.id").String() != requestID {
+			// 状态查询返回了业务错误或认不出的正文：只留证据，不据此结算或退款。
+			var evidenceSnap *CompShareH3Snapshot
+			if raw, ok := c.Get(CompShareH3ContextKey); ok {
+				evidenceSnap, _ = raw.(*CompShareH3Snapshot)
+			}
+			s.recordH3UpstreamEvidence(c, account, evidenceSnap, GrokMediaEndpointVideoContent, statusResp.StatusCode, statusResp.Header, statusBody, "task_receipt_mismatch")
 			return nil, fmt.Errorf("CompShare task receipt mismatch")
 		}
 		if raw, ok := c.Get(CompShareH3ContextKey); ok {
