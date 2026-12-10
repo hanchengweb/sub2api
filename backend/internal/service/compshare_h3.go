@@ -427,14 +427,9 @@ func (s *OpenAIGatewayService) settleCompShareH3(ctx context.Context, snap *Comp
 		return errors.New("H3 billing unavailable")
 	}
 	refund, err := repo.SettleCompShareH3(ctx, snap.RequestID, snap.UserID, snap.APIKeyID, status, res, seconds)
-	if err == nil && s.billingCacheService != nil {
-		_ = s.billingCacheService.InvalidateUserBalance(ctx, snap.UserID)
-		_ = s.billingCacheService.InvalidateAPIKeyRateLimit(ctx, snap.APIKeyID)
-	}
-	if err == nil && refund > 0 && s.schedulerSnapshot != nil && s.accountRepo != nil {
-		if account, fetchErr := s.accountRepo.GetByID(ctx, snap.AccountID); fetchErr == nil && account != nil {
-			_ = s.schedulerSnapshot.UpdateAccountInCache(ctx, account)
-		}
+	if err == nil {
+		// 结算已提交；缓存清理尽力而为，失败只会让缓存多活到自然过期，不影响账本。
+		_ = s.invalidateAfterCompShareH3Settle(ctx, snap, refund)
 	}
 	return err
 }
