@@ -294,8 +294,3 @@ func (s *OpenAIGatewayService) H3AccountTiers(ctx context.Context, groupID *int6
 	}
 	return lower, available
 }
-
-// 适配 net/http 的响应头，避免在日志里带出密钥：只取状态码与上游错误信息。
-func h3UpstreamErrorMessage(raw []byte) string {
-	return strings.TrimSpace(extractUpstreamErrorMessage(raw))
-}
