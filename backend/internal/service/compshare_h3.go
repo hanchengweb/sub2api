@@ -234,6 +234,8 @@ type CompShareH3Snapshot struct {
 	Dispatched     bool   `json:"-"`
 	Settled        bool   `json:"-"`
 	TerminalStatus string `json:"-"`
+	// CreatedAt 是预留（提交）时间，只在读回执时由库填充；零值表示不知道，按「未超时」处理。
+	CreatedAt time.Time `json:"-"`
 	// Verify 只在重放校验时置位：用同一幂等键向原上游再确认一次，不重新预留、不重新认领。
 	Verify bool `json:"-"`
 }
@@ -467,6 +469,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	if !ok {
 		return nil, errors.New("H3 durable billing unavailable")
 	}
+	requestedID := id
 	var snap *CompShareH3Snapshot
 	if endpoint == GrokMediaEndpointVideosGenerations {
 		raw, _ := c.Get(CompShareH3ContextKey)
@@ -517,7 +520,16 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	upstreamCtx, release := detachUpstreamContext(ctx)
 	defer release()
 	ctx = upstreamCtx
-	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(upstreamCtx), endpoint.httpMethod(), target, bytes.NewReader(body))
+	// 已绑任务号的状态查询：上游挂起时由网关先于客户端的超时结束这次调用，回「处理中」而不是让客户端等到超时。
+	// 截止时间只约束这一次上游请求（含读正文），不带进后面的结算与账号处理。
+	isStatusQuery := endpoint == GrokMediaEndpointVideoStatus
+	reqCtx := upstreamCtx
+	if isStatusQuery {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(upstreamCtx, h3StatusQueryTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(reqCtx), endpoint.httpMethod(), target, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -533,6 +545,11 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	resp, err := s.httpUpstream.Do(req, proxy, a.ID, a.Concurrency)
 	if err != nil {
+		if isStatusQuery {
+			reason := h3QueryFailureReason(err, reqCtx)
+			s.recordH3UpstreamEvidence(c, a, snap, endpoint, 0, nil, []byte(err.Error()), reason)
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, reason, err)
+		}
 		// 秘塔：连接建立前就失败，请求一个字节都没发出，上游不可能建单，可以放心换另一家。
 		// CompShare 的行为保持原样（一律当作结果未知）。
 		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify && a.IsMetasoH3Account() && isH3PreSendTransportError(err) {
@@ -548,6 +565,11 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	defer resp.Body.Close()
 	raw, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
+		if isStatusQuery {
+			reason := h3QueryFailureReason(err, reqCtx)
+			s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, nil, reason)
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, reason, err)
+		}
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
@@ -576,6 +598,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		if outcome != h3SubmissionUnknown {
 			return nil, s.rejectH3Submission(ctx, c, a, snap, resp.StatusCode, outcome)
 		}
+		if isStatusQuery {
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, evidenceReason, fmt.Errorf("H3 query HTTP %d", resp.StatusCode))
+		}
 		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
 		if a.IsMetasoH3Account() {
 			return nil, fmt.Errorf("Metaso HTTP %d", resp.StatusCode)
@@ -584,6 +609,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	if !gjson.ValidBytes(raw) {
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "invalid_json")
+		if isStatusQuery {
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, "invalid_json", errors.New("invalid CompShare response"))
+		}
 		return nil, errors.New("invalid CompShare response")
 	}
 	// HTTP 2xx 但正文是业务错误：提交时判定为明确没建单（需要「错误码非零且没有任何任务号」同时成立）；
@@ -593,6 +621,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 			return nil, s.rejectH3BusinessError(ctx, c, a, snap, resp, raw, biz)
 		}
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "business_error_outcome_unknown")
+		if isStatusQuery {
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, "business_error_outcome_unknown", errors.New("H3 upstream returned a business error; task state is unchanged"))
+		}
 		return nil, errors.New("H3 upstream returned a business error; task state is unchanged")
 	}
 	taskID := gjson.GetBytes(raw, "task.id").String()
@@ -601,6 +632,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	if !arkVideoTaskID.MatchString(taskID) || (endpoint != GrokMediaEndpointVideosGenerations && taskID != snap.TaskID) {
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "task_receipt_mismatch")
+		if isStatusQuery {
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, "task_receipt_mismatch", errors.New("CompShare task receipt mismatch"))
+		}
 		return nil, errors.New("CompShare task receipt mismatch")
 	}
 	if endpoint == GrokMediaEndpointVideosGenerations {
@@ -616,6 +650,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	if status == "succeeded" {
 		if _, err := h3ContentURL(a, raw); err != nil {
 			s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "unsupported_content_url")
+			if isStatusQuery {
+				return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, "unsupported_content_url", err)
+			}
 			return nil, err
 		}
 	}
@@ -624,6 +661,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	seconds := outputSeconds.Float()
 	if status == "succeeded" && outputSeconds.Type != gjson.Number {
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "missing_output_seconds")
+		if isStatusQuery {
+			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, "missing_output_seconds", errors.New("H3 terminal usage requires a numeric output_seconds receipt"))
+		}
 		return nil, errors.New("H3 terminal usage requires a numeric output_seconds receipt")
 	}
 	switch status {

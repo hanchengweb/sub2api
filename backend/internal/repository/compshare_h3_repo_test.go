@@ -98,6 +98,8 @@ func TestCompShareH3PostgresAtomicSettlement(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, snap)
 	require.Equal(t, 50.0, snap.Billing.BalanceCost)
+	require.False(t, snap.CreatedAt.IsZero(), "the submission time feeds the 30 minute pending-review rule")
+	require.WithinDuration(t, time.Now(), snap.CreatedAt, time.Minute)
 	replay, err := repo.Apply(ctx, first)
 	require.NoError(t, err)
 	require.False(t, replay.Applied)

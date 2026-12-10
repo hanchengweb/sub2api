@@ -44,9 +44,19 @@ type h3StandIn struct {
 	create func(host string, n int) (int, string, error)
 	// status 按任务号返回查询响应。
 	status func(host, taskID string) (int, string)
+	// doStatus 若设置，接管全部 GET：可以阻塞到请求被取消、返回传输错误或脚本化响应。
+	// 它在锁外执行，所以挂起的查询不会卡住其他请求，也不会卡住 hits 的读取。
+	doStatus func(req *http.Request) (*http.Response, error)
 }
 
 func (u *h3StandIn) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if req.Method == http.MethodGet && u.doStatus != nil {
+		u.mu.Lock()
+		u.hits = append(u.hits, h3Hit{Host: req.URL.Host, Path: req.URL.Path, Method: req.Method, Authorization: req.Header.Get("Authorization")})
+		hook := u.doStatus
+		u.mu.Unlock()
+		return hook(req)
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	var body []byte
@@ -105,10 +115,12 @@ type h3ReceiptRepo struct {
 	status  map[string]string
 	refunds map[string]float64
 	tasks   map[string]string
+	// createdAt 覆盖回执的提交时间（缺省为零值），用来模拟「提交已过去多久」。
+	createdAt map[string]time.Time
 }
 
 func newH3ReceiptRepo() *h3ReceiptRepo {
-	return &h3ReceiptRepo{snaps: map[string]*service.CompShareH3Snapshot{}, status: map[string]string{}, refunds: map[string]float64{}, tasks: map[string]string{}}
+	return &h3ReceiptRepo{snaps: map[string]*service.CompShareH3Snapshot{}, status: map[string]string{}, refunds: map[string]float64{}, tasks: map[string]string{}, createdAt: map[string]time.Time{}}
 }
 
 func (r *h3ReceiptRepo) Apply(_ context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
@@ -135,6 +147,7 @@ func (r *h3ReceiptRepo) GetCompShareH3(_ context.Context, id string, user, key i
 			copied.Dispatched = snap.Dispatched
 			copied.Settled = r.status[requestID] != ""
 			copied.TerminalStatus = r.status[requestID]
+			copied.CreatedAt = r.createdAt[requestID]
 			return &copied, nil
 		}
 	}

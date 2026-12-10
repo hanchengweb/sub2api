@@ -529,8 +529,15 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
+	// H3：下载前的状态核对同样不能无限挂起，只约束这一次状态请求，不约束后面的成片传输。
+	statusCtx := upstreamCtx
+	if account.IsH3VideoAccount() {
+		var cancelStatus context.CancelFunc
+		statusCtx, cancelStatus = context.WithTimeout(upstreamCtx, h3StatusQueryTimeout)
+		defer cancelStatus()
+	}
 	statusReq, err := http.NewRequestWithContext(
-		WithHTTPUpstreamRedirectsDisabled(upstreamCtx),
+		WithHTTPUpstreamRedirectsDisabled(statusCtx),
 		http.MethodGet,
 		statusURL,
 		nil,
@@ -553,6 +560,11 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	statusResp, err := s.httpUpstream.Do(statusReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		if account.IsH3VideoAccount() {
+			reason := h3QueryFailureReason(err, statusCtx)
+			s.recordH3UpstreamEvidence(c, account, h3SnapshotFromContext(c), GrokMediaEndpointVideoContent, 0, nil, []byte(err.Error()), reason)
+			return nil, answerH3ContentUnavailable(c, err)
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	statusRequestID := firstNonEmpty(statusResp.Header.Get("x-request-id"), statusResp.Header.Get("xai-request-id"))
@@ -562,12 +574,24 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		if statusResp.StatusCode < 400 {
 			return nil, fmt.Errorf("grok media status redirect is not allowed")
 		}
+		if account.IsH3VideoAccount() && h3TransientHTTPStatus(statusResp.StatusCode) {
+			// H3：上游暂时不可用或限流不是任务的结论，回可重试的 503，不落终态、不结算。
+			raw := s.readUpstreamErrorBody(statusResp)
+			s.recordH3UpstreamEvidence(c, account, h3SnapshotFromContext(c), GrokMediaEndpointVideoContent, statusResp.StatusCode, statusResp.Header, raw, "http_error_unknown_outcome")
+			if account.IsMetasoH3Account() && statusResp.StatusCode >= 500 {
+				s.handleGrokAccountUpstreamError(ctx, account, statusResp.StatusCode, statusResp.Header, raw)
+			}
+			return nil, answerH3ContentUnavailable(c, fmt.Errorf("H3 status HTTP %d", statusResp.StatusCode))
+		}
 		return s.handleGrokMediaErrorResponse(ctx, statusResp, c, account, statusRequestID, "")
 	}
 	statusBody, err := ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, openAITooLargeError)
 	_ = statusResp.Body.Close()
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		if account.IsH3VideoAccount() {
+			return nil, answerH3ContentUnavailable(c, err)
+		}
 		return nil, err
 	}
 
@@ -578,18 +602,14 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	if account.IsH3VideoAccount() {
 		if gjson.GetBytes(statusBody, "task.id").String() != requestID {
 			// 状态查询返回了业务错误或认不出的正文：只留证据，不据此结算或退款。
-			var evidenceSnap *CompShareH3Snapshot
-			if raw, ok := c.Get(CompShareH3ContextKey); ok {
-				evidenceSnap, _ = raw.(*CompShareH3Snapshot)
-			}
-			s.recordH3UpstreamEvidence(c, account, evidenceSnap, GrokMediaEndpointVideoContent, statusResp.StatusCode, statusResp.Header, statusBody, "task_receipt_mismatch")
-			return nil, fmt.Errorf("CompShare task receipt mismatch")
+			s.recordH3UpstreamEvidence(c, account, h3SnapshotFromContext(c), GrokMediaEndpointVideoContent, statusResp.StatusCode, statusResp.Header, statusBody, "task_receipt_mismatch")
+			return nil, answerH3ContentUnavailable(c, fmt.Errorf("CompShare task receipt mismatch"))
 		}
 		if raw, ok := c.Get(CompShareH3ContextKey); ok {
 			if snap, ok := raw.(*CompShareH3Snapshot); ok {
 				status := gjson.GetBytes(statusBody, "task.status").String()
 				if status == "succeeded" && gjson.GetBytes(statusBody, "task.usage.output_seconds").Type != gjson.Number {
-					return nil, fmt.Errorf("H3 terminal usage requires numeric output_seconds")
+					return nil, answerH3ContentUnavailable(c, fmt.Errorf("H3 terminal usage requires numeric output_seconds"))
 				}
 				if status == "succeeded" || status == "failed" || status == "cancelled" || status == "blocked" {
 					if settleErr := s.settleCompShareH3(ctx, snap, status, gjson.GetBytes(statusBody, "task.resolution").String(), gjson.GetBytes(statusBody, "task.usage.output_seconds").Float()); settleErr != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -60,8 +61,9 @@ func (r *usageBillingRepository) GetCompShareH3(ctx context.Context, id string, 
 	var taskID string
 	var dispatched, settled bool
 	var terminalStatus string
-	err := r.db.QueryRowContext(ctx, `SELECT h3_snapshot,COALESCE(task_id,''),dispatched_at IS NOT NULL,settled_at IS NOT NULL,COALESCE(settled_status,'')
- FROM media_task_charges WHERE (request_id=$1 OR task_id=$1) AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL`, id, userID, keyID).Scan(&raw, &taskID, &dispatched, &settled, &terminalStatus)
+	var createdAt time.Time
+	err := r.db.QueryRowContext(ctx, `SELECT h3_snapshot,COALESCE(task_id,''),dispatched_at IS NOT NULL,settled_at IS NOT NULL,COALESCE(settled_status,''),created_at
+ FROM media_task_charges WHERE (request_id=$1 OR task_id=$1) AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL`, id, userID, keyID).Scan(&raw, &taskID, &dispatched, &settled, &terminalStatus, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -73,6 +75,7 @@ func (r *usageBillingRepository) GetCompShareH3(ctx context.Context, id string, 
 		return nil, err
 	}
 	snap.TaskID, snap.Dispatched, snap.Settled, snap.TerminalStatus = taskID, dispatched, settled, terminalStatus
+	snap.CreatedAt = createdAt
 	return &snap, nil
 }
 
