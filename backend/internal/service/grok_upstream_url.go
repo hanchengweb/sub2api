@@ -94,7 +94,7 @@ func buildGrokBillingURL(account *Account, cfg *config.Config, weekly bool) (str
 }
 
 func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaEndpoint, requestID string) (string, error) {
-	if account.IsCompShareH3Account() {
+	if account.IsH3VideoAccount() {
 		return buildCompShareH3URL(account, cfg, endpoint, requestID)
 	}
 	if account.IsArkVideoAccount() {

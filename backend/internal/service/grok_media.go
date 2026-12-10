@@ -380,7 +380,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	if account == nil {
 		return nil, fmt.Errorf("grok account is required")
 	}
-	if account.IsCompShareH3Account() {
+	if account.IsH3VideoAccount() {
 		return s.forwardCompShareH3(ctx, c, account, endpoint, requestID, body, contentType)
 	}
 	if account.IsArkVideoAccount() {
@@ -575,7 +575,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	if account.IsArkVideoAccount() {
 		contentURL, err = arkVideoContentURL(statusBody)
 	}
-	if account.IsCompShareH3Account() {
+	if account.IsH3VideoAccount() {
 		if gjson.GetBytes(statusBody, "task.id").String() != requestID {
 			return nil, fmt.Errorf("CompShare task receipt mismatch")
 		}
@@ -592,7 +592,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 				}
 			}
 		}
-		contentURL, err = compShareH3ContentURL(statusBody)
+		contentURL, err = h3ContentURL(account, statusBody)
 	}
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())

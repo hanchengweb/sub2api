@@ -3,8 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,22 +34,28 @@ func (a *Account) IsCompShareH3Account() bool {
 }
 
 func buildCompShareH3URL(a *Account, cfg *config.Config, endpoint GrokMediaEndpoint, id string) (string, error) {
-	if !a.IsCompShareH3Account() {
-		return "", errors.New("CompShare H3 account required")
+	if !a.IsH3VideoAccount() {
+		return "", errors.New("H3 video account required")
 	}
-	if _, err := grokOperatorPolicyValidator(cfg)(compShareH3BaseURL); err != nil {
+	base := h3BaseURL(a)
+	if _, err := grokOperatorPolicyValidator(cfg)(base); err != nil {
 		return "", err
+	}
+	// 秘塔的 V2 接口比 CompShare 多一层 /api 前缀，其余路径与字段同构。
+	prefix := ""
+	if a.IsMetasoH3Account() {
+		prefix = "/api"
 	}
 	switch endpoint {
 	case GrokMediaEndpointVideosGenerations:
-		return compShareH3BaseURL + "/minimax/v2/video_generation", nil
+		return base + prefix + "/minimax/v2/video_generation", nil
 	case GrokMediaEndpointVideoStatus:
 		if !arkVideoTaskID.MatchString(id) {
-			return "", errors.New("invalid CompShare task ID")
+			return "", errors.New("invalid H3 task ID")
 		}
-		return compShareH3BaseURL + "/minimax/v2/query/video_generation/" + id, nil
+		return base + prefix + "/minimax/v2/query/video_generation/" + id, nil
 	default:
-		return "", errors.New("CompShare H3 supports generation and task lookup only")
+		return "", errors.New("H3 supports generation and task lookup only")
 	}
 }
 
@@ -225,9 +229,18 @@ type CompShareH3Snapshot struct {
 	BaseCost            float64              `json:"base_cost"`
 	Credits             float64              `json:"credits"`
 	Billing             *UsageBillingCommand `json:"billing,omitempty"`
-	Dispatched          bool                 `json:"-"`
-	Settled             bool                 `json:"-"`
-	TerminalStatus      string               `json:"-"`
+	// Vendor 记录这笔预留提交给了哪家上游；历史行为空，等同 compshare。
+	Vendor         string `json:"vendor,omitempty"`
+	Dispatched     bool   `json:"-"`
+	Settled        bool   `json:"-"`
+	TerminalStatus string `json:"-"`
+	// Verify 只在重放校验时置位：用同一幂等键向原上游再确认一次，不重新预留、不重新认领。
+	Verify bool `json:"-"`
+}
+
+// 已发出提交但没拿到任务号、也没结算：只有秘塔支持用同一幂等键向原上游核实，CompShare 保持原样等待人工处理。
+func (s *CompShareH3Snapshot) NeedsSubmissionVerification() bool {
+	return s != nil && s.Vendor == h3VendorMetaso && s.Dispatched && !s.Settled && s.TaskID == ""
 }
 
 // The receipt freezes whether this task uses organization seconds. Old receipts
@@ -246,12 +259,49 @@ type CompShareH3Repository interface {
 	SettleCompShareH3(context.Context, string, int64, int64, string, string, float64) (float64, error)
 }
 
+// h3WalkAttempts 沿同一幂等键的预留链往后找：被整笔释放并转给别家的（submission_failover）跳过，
+// 第一条仍有效的就是这个键当前的回执；没有有效回执时返回下一次预留应使用的序号。
+func h3WalkAttempts(ctx context.Context, repo CompShareH3Repository, userID, keyID int64, id, payloadHash string) (live *CompShareH3Snapshot, next int, err error) {
+	for attempt := 0; attempt < h3MaxSubmissionAttempts; attempt++ {
+		snap, err := repo.GetCompShareH3(ctx, h3AttemptRequestID(userID, keyID, id, attempt), userID, keyID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if snap == nil {
+			return nil, attempt, nil
+		}
+		if payloadHash != "" && snap.PayloadHash != payloadHash {
+			return nil, 0, ErrUsageBillingRequestConflict
+		}
+		if snap.Settled && snap.TerminalStatus == h3SubmissionFailoverStatus {
+			continue
+		}
+		return snap, attempt, nil
+	}
+	return nil, h3MaxSubmissionAttempts, nil
+}
+
+// FindCompShareH3Receipt 按幂等键找到当前有效的回执（没有则返回 nil），供 handler 在选账号前决定是否重放。
+// 请求体无法规范化时返回 nil：由后续的预留流程给出原来的参数错误。
+func (s *OpenAIGatewayService) FindCompShareH3Receipt(ctx context.Context, key *APIKey, body []byte, id string) (*CompShareH3Snapshot, error) {
+	repo, ok := s.usageBillingRepo.(CompShareH3Repository)
+	if !ok || key == nil || strings.TrimSpace(id) == "" || len(id) > 128 {
+		return nil, nil
+	}
+	canonical, err := NormalizeCompShareH3Request(body)
+	if err != nil {
+		return nil, nil
+	}
+	live, _, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, HashUsageRequestPayload(canonical))
+	return live, err
+}
+
 func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIKey, a *Account, body []byte, id string) (*CompShareH3Snapshot, error) {
 	repo, ok := s.usageBillingRepo.(CompShareH3Repository)
 	if !ok {
 		return nil, errors.New("H3 durable billing unavailable")
 	}
-	if key == nil || key.User == nil || key.Group == nil || key.GroupID == nil || a == nil || !a.IsCompShareH3Account() || a.GetMappedModel(CompShareH3Model) != CompShareH3Model || strings.TrimSpace(a.GetCredential("api_key")) == "" {
+	if key == nil || key.User == nil || key.Group == nil || key.GroupID == nil || a == nil || !a.IsH3VideoAccount() || a.GetMappedModel(CompShareH3Model) != CompShareH3Model || strings.TrimSpace(a.GetCredential("api_key")) == "" {
 		return nil, errors.New("H3 requires a configured CompShare API-key route")
 	}
 	if _, err := buildCompShareH3URL(a, s.cfg, GrokMediaEndpointVideosGenerations, ""); err != nil {
@@ -267,19 +317,24 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 	if id == "" {
 		id = generateRequestID()
 	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", key.UserID, key.ID, id)))
-	requestID := "csh3-" + hex.EncodeToString(digest[:])[:56]
-	snap, err := repo.GetCompShareH3(ctx, requestID, key.UserID, key.ID)
+	hash := HashUsageRequestPayload(canonical)
+	snap, attempt, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, hash)
 	if err != nil {
 		return nil, err
 	}
-	hash := HashUsageRequestPayload(canonical)
 	if snap != nil {
-		if snap.PayloadHash != hash {
-			return nil, ErrUsageBillingRequestConflict
-		}
 		return snap, nil
 	}
+	if attempt >= h3MaxSubmissionAttempts {
+		return nil, errors.New("H3 submission attempts exhausted for this idempotency key")
+	}
+	// 新建预留之前才判断这家上游能不能接这个请求；已有回执的重放按原上游处理，不再重判。
+	if a.IsMetasoH3Account() {
+		if err := metasoH3Eligible(canonical); err != nil {
+			return nil, err
+		}
+	}
+	requestID := h3AttemptRequestID(key.UserID, key.ID, id, attempt)
 	prices := map[string]float64{}
 	for _, res := range []string{"480p", "768p", "1080p", "2k", "4k"} {
 		p := key.Group.GetVideoModelPrice(CompShareH3Model, res)
@@ -296,7 +351,11 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 	res := strings.ToLower(gjson.GetBytes(canonical, "resolution").String())
 	duration := int(gjson.GetBytes(canonical, "duration").Int())
 	cost := prices[res] * float64(duration)
-	return &CompShareH3Snapshot{RequestID: requestID, UserID: key.UserID, APIKeyID: key.ID, GroupID: *key.GroupID, AccountID: a.ID, PayloadHash: hash, Request: canonical, Resolution: res, Duration: duration, Prices: prices, Multiplier: mult, BaseCost: cost, Credits: cost * mult}, nil
+	vendor := ""
+	if a.IsMetasoH3Account() {
+		vendor = h3VendorMetaso
+	}
+	return &CompShareH3Snapshot{RequestID: requestID, UserID: key.UserID, APIKeyID: key.ID, GroupID: *key.GroupID, AccountID: a.ID, PayloadHash: hash, Request: canonical, Resolution: res, Duration: duration, Prices: prices, Multiplier: mult, BaseCost: cost, Credits: cost * mult, Vendor: vendor}, nil
 }
 
 func (s *OpenAIGatewayService) ClaimCompShareH3(ctx context.Context, snap *CompShareH3Snapshot) (bool, error) {
@@ -340,7 +399,7 @@ func compShareH3ContentURL(body []byte) (string, error) {
 
 func CompShareH3SettlementAmount(snap *CompShareH3Snapshot, status, res string, seconds float64) (float64, error) {
 	switch status {
-	case "failed", "cancelled", "blocked", "submission_rejected":
+	case "failed", "cancelled", "blocked", "submission_rejected", h3SubmissionFailoverStatus:
 		return 0, nil
 	case "succeeded":
 	default:
@@ -380,6 +439,33 @@ func (s *OpenAIGatewayService) settleCompShareH3(ctx context.Context, snap *Comp
 	return err
 }
 
+// rejectH3Submission 处理「上游明确没有建单」的提交：整笔释放预留与额度。
+// 还有别的 H3 账号可接力时，预留以 submission_failover 结算并返回故障转移错误，由 handler 换账号重新预留，不写响应；
+// 否则按原行为以 submission_rejected 结算并立即把拒绝回给用户。
+func (s *OpenAIGatewayService) rejectH3Submission(ctx context.Context, c *gin.Context, a *Account, snap *CompShareH3Snapshot, status int, outcome h3SubmissionOutcome) error {
+	failover := outcome == h3SubmissionFailover && c.GetBool(H3FailoverAllowedKey)
+	settled := "submission_rejected"
+	if failover {
+		settled = h3SubmissionFailoverStatus
+	}
+	if err := s.settleCompShareH3(ctx, snap, settled, "", 0); err != nil {
+		return err
+	}
+	httpStatus, code, message := h3SubmissionRejection(a, status)
+	rejection := &H3SubmissionFailoverError{RequestID: snap.RequestID, AccountID: a.ID, Vendor: h3Vendor(a), Status: httpStatus, Code: code, Message: message}
+	if failover {
+		return rejection
+	}
+	rejection.WriteResponse(c)
+	if status == 0 {
+		return fmt.Errorf("%s connection failed before submission", rejection.Vendor)
+	}
+	if a.IsMetasoH3Account() {
+		return fmt.Errorf("Metaso HTTP %d", status)
+	}
+	return fmt.Errorf("CompShare HTTP %d", status)
+}
+
 func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Context, a *Account, endpoint GrokMediaEndpoint, id string, body []byte, contentType string) (forwardResult *OpenAIForwardResult, forwardErr error) {
 	start := time.Now()
 	repo, ok := s.usageBillingRepo.(CompShareH3Repository)
@@ -411,7 +497,8 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		id = snap.TaskID
 	}
 	defer func() {
-		if forwardErr != nil && c.Writer.Size() < 0 {
+		var failover *H3SubmissionFailoverError
+		if forwardErr != nil && !errors.As(forwardErr, &failover) && c.Writer.Size() < 0 {
 			c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Query this original request only; do not resubmit"}})
 		}
 	}()
@@ -426,7 +513,12 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	if err != nil {
 		return nil, err
 	}
-	SetActualOpenAIUpstreamEndpoint(c, strings.TrimPrefix(target, compShareH3BaseURL))
+	if endpoint == GrokMediaEndpointVideosGenerations && a.IsMetasoH3Account() {
+		if body, err = buildMetasoH3Body(snap.Request); err != nil {
+			return nil, err
+		}
+	}
+	SetActualOpenAIUpstreamEndpoint(c, strings.TrimPrefix(target, h3BaseURL(a)))
 	upstreamCtx, release := detachUpstreamContext(ctx)
 	defer release()
 	ctx = upstreamCtx
@@ -446,6 +538,13 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	}
 	resp, err := s.httpUpstream.Do(req, proxy, a.ID, a.Concurrency)
 	if err != nil {
+		// 秘塔：连接建立前就失败，请求一个字节都没发出，上游不可能建单，可以放心换另一家。
+		// CompShare 的行为保持原样（一律当作结果未知）。
+		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify && a.IsMetasoH3Account() && isH3PreSendTransportError(err) {
+			s.tempUnscheduleGrok(ctx, a, 2*time.Minute, "grok upstream temporary error")
+			setOpsUpstreamError(c, 0, "Metaso connection failed before the request was sent", "")
+			return nil, s.rejectH3Submission(ctx, c, a, snap, 0, h3SubmissionFailover)
+		}
 		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
 		return nil, err
 	}
@@ -455,13 +554,29 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		if endpoint == GrokMediaEndpointVideosGenerations && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 422 || resp.StatusCode == 429) {
-			if err := s.settleCompShareH3(ctx, snap, "submission_rejected", "", 0); err != nil {
-				return nil, err
+		outcome := h3SubmissionUnknown
+		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify {
+			outcome = h3ClassifySubmission(a, resp.StatusCode)
+		}
+		if a.IsMetasoH3Account() {
+			// 复用网关现有的账号异常机制：401/402/403/5xx 会临时下线账号并写入运维错误日志，
+			// 余额不足（402）因此会在后台账号列表与 ops 错误里可见。429 只是并发占满，不下线账号。
+			setOpsUpstreamError(c, resp.StatusCode, h3UpstreamErrorMessage(raw), "")
+			switch resp.StatusCode {
+			case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+				s.handleGrokAccountUpstreamError(ctx, a, resp.StatusCode, resp.Header, raw)
+			default:
+				if resp.StatusCode >= 500 {
+					s.handleGrokAccountUpstreamError(ctx, a, resp.StatusCode, resp.Header, raw)
+				}
 			}
-			c.JSON(resp.StatusCode, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "failed", "error": gin.H{"code": "compshare_submission_rejected", "message": "CompShare rejected the request; the reserved credits were released"}})
-		} else {
-			c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
+		}
+		if outcome != h3SubmissionUnknown {
+			return nil, s.rejectH3Submission(ctx, c, a, snap, resp.StatusCode, outcome)
+		}
+		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
+		if a.IsMetasoH3Account() {
+			return nil, fmt.Errorf("Metaso HTTP %d", resp.StatusCode)
 		}
 		return nil, fmt.Errorf("CompShare HTTP %d", resp.StatusCode)
 	}
@@ -481,12 +596,12 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		}
 		snap.TaskID = taskID
 	}
-	status := gjson.GetBytes(raw, "task.status").String()
+	status := h3NormalizeStatus(a, gjson.GetBytes(raw, "task.status").String())
 	if status == "" {
 		status = "queued"
 	}
 	if status == "succeeded" {
-		if _, err := compShareH3ContentURL(raw); err != nil {
+		if _, err := h3ContentURL(a, raw); err != nil {
 			return nil, err
 		}
 	}

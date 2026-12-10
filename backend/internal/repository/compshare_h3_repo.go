@@ -240,7 +240,7 @@ func (r *usageBillingRepository) SettleCompShareH3(ctx context.Context, id strin
 		actual, measurement := int64(0), "provider_failure"
 		if status == "succeeded" {
 			actual, measurement = int64(math.Ceil(seconds)), "provider_output"
-		} else if status == "submission_rejected" {
+		} else if status == "submission_rejected" || status == "submission_failover" {
 			measurement = "submission_rejected"
 		}
 		if err = settleOrganizationMediaQuota(ctx, tx, userID, snap.MediaQuotaRequestID, "", actual, measurement); err != nil {
