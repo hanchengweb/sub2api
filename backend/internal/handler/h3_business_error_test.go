@@ -420,8 +420,12 @@ func TestH3QueryBusinessErrorNeverSettlesOrRefunds(t *testing.T) {
 			f.upstream.status = func(string, string) (int, string) { return 200, tc.bad }
 			for i := 0; i < 3; i++ {
 				recorder := f.get(tc.taskID)
-				require.GreaterOrEqual(t, recorder.Code, 500, recorder.Body.String())
+				// 已绑任务号的查询遇到对方的业务错误：回 200 处理中，编号与请求一致，客户端继续查原任务。
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Equal(t, "running", gjson.Get(recorder.Body.String(), "status").String(), recorder.Body.String())
+				require.Equal(t, tc.taskID, gjson.Get(recorder.Body.String(), "id").String())
 				require.NotContains(t, strings.ToLower(recorder.Body.String()), `"failed"`)
+				requireNoVendorLeakExceptTask(t, recorder.Body.String())
 				require.Empty(t, f.receipts.status[receipts[0].RequestID], "a query business error must not settle the task")
 				require.Empty(t, f.receipts.refunds[receipts[0].RequestID], "a query business error must never refund")
 			}
