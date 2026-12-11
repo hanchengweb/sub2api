@@ -10,21 +10,24 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// H3 线路：同一个 MiniMax-H3 视频模型在两家上游各开一个对外名字。
+// H3 线路：同一个 MiniMax-H3 视频模型在两家上游各有一个内部线路名。用户只会看到 MiniMax-H3。
 //
-//	MiniMax-H3            旧名，行为不变：按账号 priority 顺序用，明确没建单才换另一家。
-//	MiniMax-H3-CompShare  只走优云（CompShare）账号。
-//	MiniMax-H3-Metaso     只走秘塔（Metaso）账号。
+//	MiniMax-H3            用户可见的名字；运营配置为「自动」时按账号 priority 顺序用，明确没建单才换另一家。
+//	MiniMax-H3-CompShare  内部线路名：只走优云（CompShare）账号。
+//	MiniMax-H3-Metaso     内部线路名：只走秘塔（Metaso）账号。
 //
-// 线路名只在网关入口和回执里出现：发给两家上游的请求体、价格快照、结算金额与旧名完全相同
-// （规范名 MiniMax-H3）。选了某条线路，就只会落到这家上游的账号，不会悄悄换到另一家。
+// 走哪条线路由运营在 CRM 配置（settings 的 h3_line_policy，见 h3_line_policy.go），不由请求里的名字决定：
+// 请求体里三个名字中的任何一个到达网关，都会在入口被改写成运营当前的线路（已装的旧版桌面端可能直接提交线路名）。
+// 线路名只在网关内部和回执里出现：发给两家上游的请求体、价格快照、结算金额与旧名完全相同（规范名 MiniMax-H3）。
+// 选了某条线路，就只会落到这家上游的账号，不会悄悄换到另一家。线路名只对管理员可见。
 const (
 	H3LineCompShareModel = "MiniMax-H3-CompShare"
 	H3LineMetasoModel    = "MiniMax-H3-Metaso"
 
 	// 选中的线路没有可用账号（停接、被暂停、没配）时的错误码与文案；此时没有预留，没扣积分。
+	// 文案不含线路名与厂商名；错误码保持不变，已装的客户端可能按码处理。
 	H3LineUnavailableCode    = "h3_line_unavailable"
-	H3LineUnavailableMessage = "这条线路暂时不可用，未扣积分，请稍后再试，或改选另一条线路。"
+	H3LineUnavailableMessage = "视频生成暂时不可用，未扣积分，请稍后再试。"
 )
 
 // 线路请求选中的账号不属于这条线路（上游不对，或账号映射里没有该线路名，即已停接）。
@@ -88,77 +91,80 @@ func H3LineOfBody(body []byte) string {
 	return ""
 }
 
-// PublicModel 是用户请求时用的模型名：线路回执是线路名，旧回执（没有该字段）是规范名。
-func (s *CompShareH3Snapshot) PublicModel() string {
-	if s != nil && s.Line != "" {
+// PublicModel 是用户可见的模型名，恒为 MiniMax-H3：线路由运营在 CRM 配置，不是用户的选择，也不该出现在用量里。
+// 实际服务的线路记在回执的 Line 字段，管理员通过用量的映射链看到（见 handler/compshare_h3.go）。
+//
+// 调用方（逐个核对过）：用量记录的 Model（handler/compshare_h3.go）、结算时的用量记录（compshare_h3.go）、
+// 回执的请求体摘要里的模型（repository/compshare_h3_repo.go:31，仓库侧读取时同时认旧回执里存的线路名）。
+func (s *CompShareH3Snapshot) PublicModel() string { return CompShareH3Model }
+
+// PublicH3ModelName 把 H3 线路名换成用户可见的 MiniMax-H3，其他模型名原样返回。
+// 线路名只在上线前的用量记录里作为模型名出现过；用户侧的用量展示统一走它。
+func PublicH3ModelName(model string) string {
+	if IsH3LineModel(model) {
+		return CompShareH3Model
+	}
+	return model
+}
+
+// ActualLineModel 是这笔回执实际走的线路名（MiniMax-H3-CompShare / -Metaso），只给管理员面使用。
+// 旧名路径（自动）没有 Line，按提交的上游反推。
+func (s *CompShareH3Snapshot) ActualLineModel() string {
+	if s == nil {
+		return ""
+	}
+	if s.Line != "" {
 		return s.Line
 	}
-	return CompShareH3Model
+	if s.Vendor == h3VendorMetaso {
+		return H3LineMetasoModel
+	}
+	return H3LineCompShareModel
 }
 
-// h3PayloadHash 是回执重放核对用的载荷哈希。旧名的计算与此前逐字节相同；
-// 线路请求把线路名并进去，同一个幂等键换线路重放会得到「载荷冲突」，不会静默落到另一条线路。
-func h3PayloadHash(canonical []byte, line string) string {
-	if line == "" {
-		return HashUsageRequestPayload(canonical)
+// h3PayloadHash 是回执重放核对用的载荷哈希，与线路无关：线路是运营当前的配置，用户重试同一个幂等键时
+// 运营可能刚好切了线，哈希里带线路就会把一次正常重试当成「载荷冲突」。它与改动前旧名的哈希逐字节相同。
+func h3PayloadHash(canonical []byte) string { return HashUsageRequestPayload(canonical) }
+
+// h3PayloadHashes 返回重放核对接受的全部哈希：新格式，加上改动前线路请求写进回执的两种带线路名的格式。
+// 这样上线前已经产生的线路回执，切线之后重试仍能识别为重放。第一个是新回执使用的哈希。
+func h3PayloadHashes(canonical []byte) []string {
+	hashes := []string{h3PayloadHash(canonical)}
+	for _, line := range H3LineModels() {
+		withLine, err := sjson.SetBytes(canonical, "h3_line", line)
+		if err != nil {
+			withLine = append(append([]byte(nil), canonical...), []byte("|"+line)...)
+		}
+		hashes = append(hashes, HashUsageRequestPayload(withLine))
 	}
-	withLine, err := sjson.SetBytes(canonical, "h3_line", line)
-	if err != nil {
-		return HashUsageRequestPayload(append(append([]byte(nil), canonical...), []byte("|"+line)...))
-	}
-	return HashUsageRequestPayload(withLine)
+	return hashes
 }
 
-// H3LineRequestError 是线路请求在提交前就被拒绝的原因：规格不被这条线路支持。
-// 此时没有预留，没扣积分；文案是给用户看的。
-type H3LineRequestError struct {
-	Line    string
-	Message string
-}
-
-func (e *H3LineRequestError) Error() string { return e.Message }
-
-// ValidateH3LineRequest 在选账号与预留之前核对线路请求的规格。
-// 旧名与非 H3 模型返回 (空串, nil)，流程完全不变。
-func ValidateH3LineRequest(body []byte) (string, error) {
-	line := H3LineOfBody(body)
-	if line == "" {
-		return "", nil
-	}
-	canonical, err := NormalizeCompShareH3Request(body)
-	if err != nil {
-		return line, &H3LineRequestError{Line: line, Message: h3LineLabel(line) + "不接受这个请求：" + err.Error() + "。未扣积分。"}
-	}
-	if line == H3LineMetasoModel {
-		if reason := metasoH3Violation(canonical); reason != "" {
-			return line, &H3LineRequestError{Line: line, Message: metasoH3LineMessage(reason)}
+// h3HashAccepted 判断回执里存的哈希是否在接受集合里。
+func h3HashAccepted(stored string, accepted []string) bool {
+	for _, hash := range accepted {
+		if stored == hash {
+			return true
 		}
 	}
-	return line, nil
+	return false
 }
 
-func h3LineLabel(line string) string {
-	if line == H3LineMetasoModel {
-		return "秘塔线路"
+// H3BodyForLine 把请求体里的模型名改写成目标线路名（line 为空串表示旧名 MiniMax-H3），其余字节不动。
+// 只在网关入口调用一次；之后的规范化、回执、发给上游的请求体都以规范名 MiniMax-H3 为准。
+func H3BodyForLine(body []byte, line string) []byte {
+	target := line
+	if target == "" {
+		target = CompShareH3Model
 	}
-	return "优云线路"
-}
-
-// metasoH3LineMessage 给秘塔线路的规格拒绝写一句人话，并点明限制。
-func metasoH3LineMessage(reason string) string {
-	switch reason {
-	case h3ViolationResolution:
-		return "秘塔线路不支持这个清晰度，可选 480P、768P、1080P、2K（4K 请改选优云线路）。未扣积分。"
-	case h3ViolationDuration:
-		return "秘塔线路的视频时长为 4 到 15 秒，超过 15 秒请缩短时长，或改选优云线路（最长 30 秒）。未扣积分。"
-	case h3ViolationAudio:
-		return "秘塔线路不支持参考音频，请去掉音频，或改选优云线路。未扣积分。"
-	case h3ViolationImages:
-		return "秘塔线路最多 5 张参考图，其中首帧、尾帧各最多 1 张。未扣积分。"
-	case h3ViolationAdaptive:
-		return "秘塔线路在只有文字、没有参考图时不支持自适应画幅，请指定画幅，或提供参考图。未扣积分。"
+	if gjson.GetBytes(body, "model").String() == target {
+		return body
 	}
-	return "秘塔线路不支持这个请求。未扣积分。"
+	rewritten, err := sjson.SetBytes(body, "model", target)
+	if err != nil {
+		return body
+	}
+	return rewritten
 }
 
 // adjustForLine 把上游拒绝转成线路请求该看到的样子：

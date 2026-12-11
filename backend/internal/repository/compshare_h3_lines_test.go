@@ -12,13 +12,14 @@ import (
 )
 
 // 真实 PostgreSQL（H3_TEST_POSTGRES_DSN 指向一次性夹具）：线路回执的组织额度预留、认领、失败整笔退款只一次、成功结算一次。
-// 旧名（Line 为空）的预留 model 仍是 MiniMax-H3，快照里没有 line 字段。
+// 线路由运营配置之后，预留的 model 一律是用户可见的 MiniMax-H3，线路只记在快照的 line 字段里；
+// 旧名（Line 为空）的快照里没有 line 字段。上线前按线路名预留、仍在途的任务结算时仍认。
 func TestCompShareH3LinesQuotaModelRefundAndSettlement(t *testing.T) {
 	for _, line := range []string{"", service.H3LineCompShareModel, service.H3LineMetasoModel} {
 		wantModel := service.CompShareH3Model
 		name := "legacy"
 		if line != "" {
-			wantModel, name = line, line
+			name = line
 		}
 		reservationModel := func(t *testing.T, f h3QuotaFixture, id string) string {
 			t.Helper()
@@ -100,7 +101,7 @@ func TestCompShareH3LinesQuotaModelRefundAndSettlement(t *testing.T) {
 			f.apply(t, cmd)
 			other := service.H3LineMetasoModel
 			if line == service.H3LineMetasoModel {
-				other = service.CompShareH3Model
+				other = service.H3LineCompShareModel
 			}
 			_, err := f.db.Exec(`UPDATE organization_media_reservations SET model=$2 WHERE request_id=$1`, cmd.RequestID, other)
 			require.NoError(t, err)
@@ -110,5 +111,42 @@ func TestCompShareH3LinesQuotaModelRefundAndSettlement(t *testing.T) {
 			require.False(t, claimed)
 			require.ErrorIs(t, err, service.ErrMediaQuotaConflict)
 		})
+
+		if line == "" {
+			continue
+		}
+		t.Run(name+": a task reserved under the line name before the policy existed still claims and settles", func(t *testing.T) {
+			f := newH3QuotaFixture(t, 4)
+			ctx := context.Background()
+			cmd := h3QuotaCommand("csh3-line-inflight", 4)
+			cmd.CompShareH3.Line = line
+			f.apply(t, cmd)
+			_, err := f.db.Exec(`UPDATE organization_media_reservations SET model=$2 WHERE request_id=$1`, cmd.RequestID, line)
+			require.NoError(t, err)
+
+			claimed, err := f.repo.ClaimCompShareH3(ctx, cmd.RequestID)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.NoError(t, f.repo.BindCompShareH3(ctx, cmd.RequestID, "provider-task"))
+			refund, err := f.repo.SettleCompShareH3(ctx, cmd.RequestID, 1, 7, "succeeded", "4K", 4)
+
+			require.NoError(t, err)
+			require.Zero(t, refund)
+			f.checkQuota(t, 0, 4)
+		})
 	}
+}
+
+// 预留里存的模型名与回执的对应关系（不需要数据库）：新预留是 MiniMax-H3；上线前的线路回执存的是线路名，仍认；别的线路名不认。
+func TestH3QuotaModelMatches(t *testing.T) {
+	legacy := &service.CompShareH3Snapshot{}
+	metaso := &service.CompShareH3Snapshot{Line: service.H3LineMetasoModel}
+
+	require.True(t, h3QuotaModelMatches(service.CompShareH3Model, legacy))
+	require.False(t, h3QuotaModelMatches(service.H3LineMetasoModel, legacy), "a legacy receipt never matches a line name")
+	require.True(t, h3QuotaModelMatches(service.CompShareH3Model, metaso))
+	require.True(t, h3QuotaModelMatches(service.H3LineMetasoModel, metaso), "reserved before the policy existed")
+	require.False(t, h3QuotaModelMatches(service.H3LineCompShareModel, metaso), "the other line's name is never accepted")
+	require.False(t, h3QuotaModelMatches("kling-v3", metaso))
+	require.False(t, h3QuotaModelMatches("", metaso))
 }

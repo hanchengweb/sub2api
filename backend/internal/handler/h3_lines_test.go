@@ -13,8 +13,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// H3 线路：MiniMax-H3-CompShare 只走优云账号，MiniMax-H3-Metaso 只走秘塔账号。
-// 每个用例都先断言请求落在预期的替身主机上，再看结果；旧名 MiniMax-H3 的行为由原有测试守着。
+// H3 线路由运营策略决定（settings.h3_line_policy），请求里写哪个模型名都不影响线路。
+// 每个用例都先断言请求落在预期的替身主机上，再看结果；三个名字各走各的由 h3_line_policy_test.go 守着。
 
 const (
 	lineMetasoBody    = `{"model":"MiniMax-H3-Metaso","prompt":"waves at dawn","resolution":"768p","duration":4,"ratio":"16:9"}`
@@ -77,50 +77,6 @@ func errType(recorder interface{ String() string }) string {
 	return gjson.Get(recorder.String(), "error.type").String()
 }
 
-// 别名绝不落到另一家：即使另一家优先级更高，也只用自己线路的账号；发给上游的仍是规范名。
-func TestH3LineNeverLandsOnTheOtherVendor(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		body              string
-		line              string
-		wantCreate        string
-		wantAccount       int64
-		wantVendor        string
-		metasoPriority    int
-		compSharePriority int
-	}{
-		{"CompShare line while Metaso has priority", lineCompShareBody, service.H3LineCompShareModel, compShareCreatePath, h3CompShareAccountID, "", 1, 2},
-		{"Metaso line while CompShare has priority", lineMetasoBody, service.H3LineMetasoModel, metasoCreatePath, h3MetasoAccountID, "metaso", 2, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			usage := captureH3Usage(t)
-			f := newH3LineFixture(t, tc.metasoPriority, tc.compSharePriority)
-			defer f.cleanup()
-
-			recorder := f.post("line-1", tc.body)
-
-			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-			require.Equal(t, []string{tc.wantCreate}, f.upstream.hostPaths(), "the line must reach its own vendor only")
-			hit := f.upstream.snapshot()[0]
-			require.Equal(t, "MiniMax-H3", gjson.GetBytes(hit.Body, "model").String(), "upstream always receives the canonical model name")
-			require.NotContains(t, string(hit.Body), "MiniMax-H3-")
-			receipts := f.receipts.receipts()
-			require.Len(t, receipts, 1)
-			require.Equal(t, tc.wantAccount, receipts[0].AccountID)
-			require.Equal(t, tc.wantVendor, receipts[0].Vendor)
-			require.Equal(t, tc.line, receipts[0].Line)
-			require.InDelta(t, 11.79*4, receipts[0].Credits, 1e-9, "the price is the existing MiniMax-H3 row, identical for both lines")
-			logs := usage()
-			require.Len(t, logs, 1)
-			require.Equal(t, tc.line, logs[0].Model, "usage records the line name")
-			require.Equal(t, tc.line, logs[0].RequestedModel)
-			require.NotNil(t, logs[0].UpstreamModel)
-			require.Equal(t, "MiniMax-H3", *logs[0].UpstreamModel)
-			require.Equal(t, tc.wantAccount, logs[0].AccountID)
-		})
-	}
-}
-
 // 旧名在线路上线后仍按优先级顺序用、明确没建单才换家，用量照旧记旧名。
 func TestH3LegacyNameStillOrdersByPriorityAndFailsOver(t *testing.T) {
 	usage := captureH3Usage(t)
@@ -150,7 +106,7 @@ func TestH3LegacyNameStillOrdersByPriorityAndFailsOver(t *testing.T) {
 
 // 后台把线路名误写到另一家的账号映射里：代码仍按账号的上游核对，线路请求不会用它。
 func TestH3LineIgnoresAWronglyMappedAccountOfTheOtherVendor(t *testing.T) {
-	f := newH3LineFixture(t, 1, 2)
+	f, _ := newH3PolicyFixture(t, 1, 2, "metaso")
 	defer f.cleanup()
 	f.setMapping(h3MetasoAccountID, h3PausedMapping)                                                                      // 秘塔已停接
 	f.setMapping(h3CompShareAccountID, service.CompShareH3Model, service.H3LineMetasoModel, service.H3LineCompShareModel) // 配错：优云账号带了秘塔线路名
@@ -163,12 +119,12 @@ func TestH3LineIgnoresAWronglyMappedAccountOfTheOtherVendor(t *testing.T) {
 	require.Empty(t, f.receipts.receipts(), "no reservation may be made")
 }
 
-// 停一家不影响另一家，也不影响已提交任务的查询；两边轮流停都成立。
+// 停一家不影响另一家，也不影响已提交任务的查询；两边轮流停都成立。线路由策略决定。
 func TestH3PausingOneLineLeavesTheOtherLineAndLegacyWorking(t *testing.T) {
-	f := newH3LineFixture(t, 1, 2)
+	f, repo := newH3PolicyFixture(t, 1, 2, "metaso")
 	defer f.cleanup()
 
-	// 先在秘塔线路提交一单，任务绑定在秘塔账号上。
+	// 策略在秘塔：提交一单，任务绑定在秘塔账号上。
 	require.Equal(t, http.StatusOK, f.post("pause-0", lineMetasoBody).Code)
 	require.Equal(t, []string{metasoCreatePath}, f.upstream.hostPaths())
 
@@ -182,8 +138,10 @@ func TestH3PausingOneLineLeavesTheOtherLineAndLegacyWorking(t *testing.T) {
 	require.Equal(t, []string{metasoCreatePath}, f.upstream.hostPaths(), "a paused line contacts nobody")
 	require.Len(t, f.receipts.receipts(), 1, "and reserves nothing")
 
-	// 优云线路和旧名照常；旧名此时只剩优云。
+	// 运营把策略切到优云：照常。auto 时（旧行为）此时只剩优云可用。
+	f.setPolicy(t, repo, "compshare", 8)
 	require.Equal(t, http.StatusOK, f.post("pause-2", lineCompShareBody).Code)
+	f.setPolicy(t, repo, "auto", 9)
 	require.Equal(t, http.StatusOK, f.post("pause-3", h3TextBody).Code)
 	require.Equal(t, []string{metasoCreatePath, compShareCreatePath, compShareCreatePath}, f.upstream.hostPaths())
 
@@ -195,13 +153,15 @@ func TestH3PausingOneLineLeavesTheOtherLineAndLegacyWorking(t *testing.T) {
 	require.Equal(t, http.StatusOK, poll.Code, poll.Body.String())
 	require.Equal(t, "GET metaso.cn/api/minimax/v2/query/video_generation/task-metaso-cn", f.upstream.hostPaths()[3])
 
-	// 换过来：恢复秘塔、停优云。
+	// 换过来：恢复秘塔、停优云，策略指向优云 → 不可用；指向秘塔 → 照常。
 	f.setMapping(h3MetasoAccountID, service.CompShareH3Model, service.H3LineMetasoModel)
 	f.setMapping(h3CompShareAccountID, h3PausedMapping)
+	f.setPolicy(t, repo, "compshare", 10)
 	other := f.post("pause-4", lineCompShareBody)
 	require.Equal(t, http.StatusServiceUnavailable, other.Code, other.Body.String())
 	require.Equal(t, service.H3LineUnavailableCode, errType(other.Body))
 	require.Len(t, f.upstream.snapshot(), 4, "nothing new was sent upstream")
+	f.setPolicy(t, repo, "metaso", 11)
 	require.Equal(t, http.StatusOK, f.post("pause-5", lineMetasoBody).Code)
 	require.Equal(t, metasoCreatePath, f.upstream.hostPaths()[4])
 }
@@ -225,7 +185,12 @@ func TestH3LineRejectionRefundsInFullAndNeverTriesTheOtherVendor(t *testing.T) {
 		{"Metaso content moderation", lineMetasoBody, "metaso.cn", 422, http.StatusUnprocessableEntity, "h3_content_rejected", "", metasoCreatePath},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newH3LineFixture(t, 1, 2)
+			// 线路由策略定：失败的那家就是策略所在的线路。
+			policy := "metaso"
+			if tc.failHost == "cp.compshare.cn" {
+				policy = "compshare"
+			}
+			f, _ := newH3PolicyFixture(t, 1, 2, policy)
 			defer f.cleanup()
 			f.upstream.create = func(host string, _ int) (int, string, error) {
 				if host == tc.failHost {
@@ -265,7 +230,7 @@ func TestH3LineTaskFailureRefundsOnceAndSuccessSettlesOnce(t *testing.T) {
 		{"succeeded", `{"task":{"id":"task-metaso-cn","status":"succeeded","resolution":"768P","usage":{"output_seconds":4},"content":{"url":"https://files.metaso.cn/api/minimax/v2/video_generation/task-metaso-cn/content?expires=1&signature=x"}}}`, "succeeded", func(float64) float64 { return 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newH3LineFixture(t, 1, 2)
+			f, _ := newH3PolicyFixture(t, 2, 1, "metaso")
 			defer f.cleanup()
 			require.Equal(t, http.StatusOK, f.post("task-1", lineMetasoBody).Code)
 			f.upstream.status = func(string, string) (int, string) { return 200, tc.task }
@@ -286,7 +251,7 @@ func TestH3LineTaskFailureRefundsOnceAndSuccessSettlesOnce(t *testing.T) {
 	}
 }
 
-// 规格不被线路支持：提交前就拒绝并说明，没有预留、没有上游请求。
+// 规格不被当前线路支持：提交前就拒绝并说明，没有预留、没有上游请求；文案不带线路名。
 func TestH3LineSpecRejectionHappensBeforeAnyReservation(t *testing.T) {
 	refs := func(n int) string {
 		items := make([]string, n)
@@ -295,37 +260,43 @@ func TestH3LineSpecRejectionHappensBeforeAnyReservation(t *testing.T) {
 		}
 		return strings.Join(items, ",")
 	}
+	const metasoModel, compShareModel = "MiniMax-H3", "MiniMax-H3"
 	for _, tc := range []struct {
-		name string
-		body string
-		want string
+		name   string
+		policy string
+		body   string
+		want   string
 	}{
-		{"Metaso rejects 4K", `{"model":"MiniMax-H3-Metaso","prompt":"waves","resolution":"4k","duration":4,"ratio":"16:9"}`, "不支持这个清晰度"},
-		{"Metaso rejects over 15 seconds", `{"model":"MiniMax-H3-Metaso","prompt":"waves","resolution":"768p","duration":16,"ratio":"16:9"}`, "4 到 15 秒"},
-		{"Metaso rejects more than five images", `{"model":"MiniMax-H3-Metaso","prompt":"waves","resolution":"768p","duration":4,"ratio":"16:9","reference_images":[` + refs(6) + `]}`, "最多 5 张"},
-		{"Metaso rejects reference audio", `{"model":"MiniMax-H3-Metaso","content":[{"type":"text","text":"waves"},{"type":"audio_url","audio_url":{"url":"https://a.example.invalid/a.mp3"},"role":"reference_audio"}],"resolution":"768p","duration":4,"ratio":"16:9"}`, "不支持参考音频"},
-		{"Metaso rejects text-only adaptive ratio", `{"model":"MiniMax-H3-Metaso","prompt":"waves","resolution":"768p","duration":4,"ratio":"adaptive"}`, "自适应画幅"},
-		{"CompShare rejects over 30 seconds", `{"model":"MiniMax-H3-CompShare","prompt":"waves","resolution":"768p","duration":31,"ratio":"16:9"}`, "优云线路不接受"},
-		{"CompShare rejects a resolution it does not have", `{"model":"MiniMax-H3-CompShare","prompt":"waves","resolution":"720p","duration":4,"ratio":"16:9"}`, "优云线路不接受"},
+		{"Metaso line rejects 4K", "metaso", `{"model":"` + metasoModel + `","prompt":"waves","resolution":"4k","duration":4,"ratio":"16:9"}`, "最高支持 2K"},
+		{"Metaso line rejects over 15 seconds", "metaso", `{"model":"` + metasoModel + `","prompt":"waves","resolution":"768p","duration":16,"ratio":"16:9"}`, "4 到 15 秒"},
+		{"Metaso line rejects more than five images", "metaso", `{"model":"` + metasoModel + `","prompt":"waves","resolution":"768p","duration":4,"ratio":"16:9","reference_images":[` + refs(6) + `]}`, "最多支持 5 张参考图"},
+		{"Metaso line rejects reference audio", "metaso", `{"model":"` + metasoModel + `","content":[{"type":"text","text":"waves"},{"type":"audio_url","audio_url":{"url":"https://a.example.invalid/a.mp3"},"role":"reference_audio"}],"resolution":"768p","duration":4,"ratio":"16:9"}`, "不支持参考音频"},
+		{"Metaso line rejects text-only adaptive ratio", "metaso", `{"model":"` + metasoModel + `","prompt":"waves","resolution":"768p","duration":4,"ratio":"adaptive"}`, "请指定画幅"},
+		{"CompShare line rejects over 30 seconds", "compshare", `{"model":"` + compShareModel + `","prompt":"waves","resolution":"768p","duration":31,"ratio":"16:9"}`, "4 到 30 秒"},
+		{"CompShare line rejects a resolution it does not have", "compshare", `{"model":"` + compShareModel + `","prompt":"waves","resolution":"720p","duration":4,"ratio":"16:9"}`, "最高支持 4K"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newH3LineFixture(t, 1, 2)
+			f, _ := newH3PolicyFixture(t, 1, 2, tc.policy)
 			defer f.cleanup()
 
 			recorder := f.post("spec-1", tc.body)
 
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Equal(t, service.H3SpecUnsupportedCode, errCode(recorder.Body))
+			require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.type").String())
 			require.Contains(t, gjson.Get(recorder.Body.String(), "error.message").String(), tc.want)
 			require.Contains(t, gjson.Get(recorder.Body.String(), "error.message").String(), "未扣积分")
+			requireNoVendorWords(t, recorder.Body.String(), tc.name)
 			require.Empty(t, f.upstream.hostPaths())
 			require.Empty(t, f.receipts.receipts())
 		})
 	}
 
-	// 各自支持的上限仍然放行：优云 4K、30 秒，秘塔 2K、15 秒。
-	f := newH3LineFixture(t, 1, 2)
+	// 各自支持的上限仍然放行：优云 4K、30 秒，秘塔 2K、15 秒。线路由策略定，请求里写什么名字都一样。
+	f, repo := newH3PolicyFixture(t, 1, 2, "compshare")
 	defer f.cleanup()
 	require.Equal(t, http.StatusOK, f.post("spec-ok-1", `{"model":"MiniMax-H3-CompShare","prompt":"waves","resolution":"4k","duration":30,"ratio":"9:16"}`).Code)
+	f.setPolicy(t, repo, "metaso", 8)
 	require.Equal(t, http.StatusOK, f.post("spec-ok-2", `{"model":"MiniMax-H3-Metaso","prompt":"waves","resolution":"2k","duration":15,"ratio":"16:9"}`).Code)
 	require.Equal(t, []string{compShareCreatePath, metasoCreatePath}, f.upstream.hostPaths())
 	hits := f.upstream.snapshot()
@@ -334,23 +305,24 @@ func TestH3LineSpecRejectionHappensBeforeAnyReservation(t *testing.T) {
 	require.Equal(t, "2K", gjson.GetBytes(hits[1].Body, "resolution").String())
 }
 
-// 去重：同一个幂等键换线路重放得到冲突，不会静默落到另一条线路；同线路重放返回原回执。
-func TestH3LineIdempotencyKeyCannotCrossLines(t *testing.T) {
-	f := newH3LineFixture(t, 1, 2)
+// 去重：同一个幂等键，不管请求里写的是三个名字里的哪一个，都是同一单；换了内容才是冲突。
+func TestH3LineIdempotencyKeyIsOneTaskWhicheverNameIsUsed(t *testing.T) {
+	f, _ := newH3PolicyFixture(t, 1, 2, "metaso")
 	defer f.cleanup()
 	require.Equal(t, http.StatusOK, f.post("dup-1", lineMetasoBody).Code)
 	require.Equal(t, []string{metasoCreatePath}, f.upstream.hostPaths())
 
-	same := f.post("dup-1", lineMetasoBody)
-	require.Equal(t, http.StatusAccepted, same.Code, same.Body.String())
-	require.True(t, gjson.Get(same.Body.String(), "idempotent_replay").Bool())
-
-	for name, body := range map[string]string{"other line": lineCompShareBody, "legacy name": h3TextBody} {
-		crossed := f.post("dup-1", body)
-		require.Equal(t, http.StatusBadRequest, crossed.Code, name+": "+crossed.Body.String())
+	for name, body := range map[string]string{"same name": lineMetasoBody, "other line name": lineCompShareBody, "legacy name": h3TextBody} {
+		replay := f.post("dup-1", body)
+		require.Equal(t, http.StatusAccepted, replay.Code, name+": "+replay.Body.String())
+		require.True(t, gjson.Get(replay.Body.String(), "idempotent_replay").Bool(), name)
 	}
 	require.Equal(t, []string{metasoCreatePath}, f.upstream.hostPaths(), "no further upstream call")
 	require.Len(t, f.receipts.receipts(), 1)
+
+	changed := f.post("dup-1", strings.Replace(lineMetasoBody, "waves at dawn", "a different prompt", 1))
+	require.GreaterOrEqual(t, changed.Code, 400, "a different request under the same key is a conflict, not a replay: %s", changed.Body.String())
+	require.Equal(t, []string{metasoCreatePath}, f.upstream.hostPaths())
 }
 
 // 分组模型列表列了 MiniMax-H3，就等于列了它的两条线路；线路只有真有账号服务时才出现。

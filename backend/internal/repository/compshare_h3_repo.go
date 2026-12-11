@@ -192,10 +192,16 @@ func validateCompShareH3QuotaReservation(ctx context.Context, tx *sql.Tx, snap *
 	if err != nil {
 		return err
 	}
-	if keyID != snap.APIKeyID || units != int64(snap.Duration) || kind != "video" || model != snap.PublicModel() || (dispatch && status != "reserved") {
+	if keyID != snap.APIKeyID || units != int64(snap.Duration) || kind != "video" || !h3QuotaModelMatches(model, snap) || (dispatch && status != "reserved") {
 		return service.ErrMediaQuotaConflict
 	}
 	return nil
+}
+
+// h3QuotaModelMatches 判断额度预留里存的模型名是否属于这张回执。新预留存 MiniMax-H3；
+// 线路由运营配置之前提交的线路回执，预留里存的是线路名，在途任务结算时仍要认。
+func h3QuotaModelMatches(stored string, snap *service.CompShareH3Snapshot) bool {
+	return stored == snap.PublicModel() || (snap.Line != "" && stored == snap.Line)
 }
 
 // The row lock covers the terminal marker, all refunds and the usage receipt.

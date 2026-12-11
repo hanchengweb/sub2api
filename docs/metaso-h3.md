@@ -38,21 +38,40 @@ Metaso 401/402/403/5xx go through the existing grok account-exception handling (
 2. Set `priority` lower than the CompShare account to prefer Metaso, higher to keep CompShare first. Both equal means normal weighted balancing.
 3. Rollback: set the Metaso account `schedulable=false` (or delete it). Receipts already bound to it keep working while the account exists; no schema change is involved.
 
-## Lines: MiniMax-H3-CompShare and MiniMax-H3-Metaso
+## Lines: chosen by operations, invisible to users
 
-Besides the legacy name `MiniMax-H3` (routing above, unchanged), clients can pick the vendor:
+Users only ever see and pick `MiniMax-H3`. Which vendor serves it is an operations setting (CRM → gateway), stored in `settings.h3_line_policy`; the two line names `MiniMax-H3-CompShare` and `MiniMax-H3-Metaso` are internal. No user-facing surface may show a vendor or line name (`/v1/models` for ordinary keys, `/v1/capabilities/video`, error bodies, task results, usage, the console).
 
-| Name | Display name | Served by |
-| --- | --- | --- |
-| `MiniMax-H3` | MiniMax H3 | priority order, failover only after a definite "no task" rejection (unchanged) |
-| `MiniMax-H3-CompShare` | MiniMax H3（优云） | CompShare accounts only |
-| `MiniMax-H3-Metaso` | MiniMax H3（秘塔） | Metaso accounts only |
+### Policy
 
-* A line is served by an account only if the account's upstream is that vendor **and** the account's `credentials.model_mapping` contains the line name. Both are checked in code (`H3AccountServesLine`), so a line name written to the other vendor's account by mistake is ignored.
-* **Pausing one vendor** is the existing switch: replace that account's `model_mapping` with the placeholder `{"MiniMax-H3-paused":"MiniMax-H3-paused"}`. The legacy name and that vendor's line stop selecting the account at once; the other vendor and the other line are untouched, and tasks already submitted (query, settlement, download) keep working because lookups never read the mapping. Resume by writing back both keys (`MiniMax-H3` and the line name; only the keys matter, the admin model whitelist writes each key to itself, which is what production uses).
-* A line request never reaches the other vendor, including after a definite rejection: it fails over only to another account of the same vendor, otherwise the reservation is released in full and the user gets `h3_line_unavailable` ("这条线路暂时不可用，未扣积分…"). When the line has no serving account at all, nothing is reserved and the same error is returned with HTTP 503.
-* The upstream request, price snapshot, settlement and refunds are identical to the legacy name: the body always carries the canonical model `MiniMax-H3`. The receipt stores the line name (`line` in the snapshot JSON, no migration); usage logs record the line name as `model` and `MiniMax-H3` as `upstream_model`; the organization video-seconds reservation records the line name as its `model`.
-* Price: a line without its own `video_model_prices` row reads the `MiniMax-H3` row, so the two lines and the legacy name always cost the same. Giving a line its own row prices it separately without a code change.
-* Specs per line: CompShare 480P/768P/1080P/2K/4K, 4–30 s. Metaso 480P/768P/1080P/2K (no 4K), 4–15 s, at most 5 images (at most one first and one last frame), no reference audio, no adaptive ratio without an image. Requests outside a line's range are rejected with HTTP 400 and an explanation **before** any reservation.
-* Idempotency: the payload hash of a line request includes the line name, so the same `Idempotency-Key` on another line (or the legacy name) is a conflict (HTTP 400), not a silent replay. The legacy name's hash is byte-identical to before.
-* Authorization: a group that lists `MiniMax-H3` in its custom model list and has a composite route for it lists and routes both lines too (`ExpandH3LineModels`, composite resolver reuse); a line appears in `/v1/models` only while some account's mapping serves it. No CRM change and no key rotation: the organization is authorized for `MiniMax-H3` only.
+* `settings.h3_line_policy` is JSON: `{"line":"compshare|metaso|auto","version":7,"updated_at":"…","updated_by":"<display name>","previous_line":"…","updated_by_id":"…","reason":"…"}`. A missing row, corrupt JSON or an unknown `line` means `auto` (version 0): the legacy behaviour (priority order, failover only after a definite "no task" rejection). Rolling back the whole feature is therefore "write `auto`" or "delete the row".
+* The gateway owns the value. CRM calls `GET` / `PUT /api/v1/admin/h3-line` (admin key). `PUT` needs an idempotency key (`X-Idempotency-Key` or `Idempotency-Key`, 8–180 characters), `expected_version` and an `operator`; it writes with a compare-and-swap on the whole stored value, so of two concurrent edits only one succeeds (`409 h3_line_version_conflict`, body carries the current state). A line with no schedulable account cannot be selected (`409 h3_line_no_account`; `auto` is always allowed). Error bodies are `{"code":<status>,"message":"<error code>","reason":"<UPPER_CODE>","data":<state, conflict errors only>}`. A repeated key replays the original result, including an original conflict.
+* Reads are cached in-process for 3 seconds (a write invalidates the writing instance at once; other instances lag at most one cache period). If the database read fails the previous value is kept; a cold start that cannot read falls back to `auto` and logs a warning.
+
+### Resolving the line of a submission
+
+Entry of `POST /v1/videos/generations` for the H3 model, in this order:
+
+1. The same `Idempotency-Key` already has a receipt (including old-format payload hashes): its line is kept. Replays and continuations never depend on the current policy, so one key is one task and one charge across a switch.
+2. Request header `X-H3-Line-Test: compshare|metaso`, honoured only when the key's owner is an administrator (ignored for everyone else, no error): that line, ignoring the policy. It is real, billed traffic.
+3. The policy line; `auto` keeps the legacy path.
+
+Whatever model name the request carries (`MiniMax-H3`, `MiniMax-H3-CompShare`, `MiniMax-H3-Metaso`) does not matter: the body model is rewritten to the resolved line before anything else reads it. The two line names stay accepted as input aliases indefinitely, because already installed desktop clients in personal-key mode keep submitting them.
+
+### What a line means
+
+* A line is served by an account only if the account's upstream is that vendor **and** the account's `credentials.model_mapping` contains the line name (`H3AccountServesLine`); a line name written on the other vendor's account is ignored.
+* **Pausing one vendor** is still the existing switch: replace that account's `model_mapping` with the placeholder `{"MiniMax-H3-paused":"MiniMax-H3-paused"}`. Tasks already submitted (query, settlement, download, replay) keep working because lookups never read the mapping.
+* A line submission never reaches the other vendor, including after a definite rejection: it fails over only to another account of the same vendor, otherwise the reservation is released in full and the user gets `h3_line_unavailable` ("视频生成暂时不可用，未扣积分，请稍后再试。"); with no serving account at all nothing is reserved and the same error is returned with HTTP 503.
+* Upstream request, price snapshot, settlement and refunds are identical for every line: the body sent upstream always carries `MiniMax-H3`. The receipt stores the line (`line` in the snapshot JSON, no migration).
+* Billing and usage: users see `MiniMax-H3` as the usage `model` (historical rows recorded under a line name are shown as `MiniMax-H3` in the user DTOs and the user model statistics); `upstream_model` stays `MiniMax-H3`; the line that served a request is only in the admin-only `model_mapping_chain` (`MiniMax-H3→MiniMax-H3-Metaso`), which is how administrators see usage per line. The organization video-seconds reservation records `MiniMax-H3`; reservations made under a line name before this change still settle (`h3QuotaModelMatches`).
+* Price: a line without its own `video_model_prices` row reads the `MiniMax-H3` row, so every line costs the same.
+* Specs (`internal/service/h3_line_spec.go`, the single source for validation, the capability endpoint and the admin API): CompShare 480P/768P/1080P/2K/4K, 4–30 s. Metaso 480P/768P/1080P/2K (no 4K), 4–15 s, at most 5 images (at most one first and one last frame), no reference audio, no adaptive ratio without an image. `auto` uses the union. A new submission outside the current range is rejected before any reservation with HTTP 400, `error.type=invalid_request_error`, `error.code=h3_spec_unsupported` and a neutral message that ends with "未扣积分". A replay is answered before the spec is checked.
+* Idempotency: the receipt hash no longer contains the line, so the same `Idempotency-Key` under any of the three names is one task. Hashes written by the previous version (with the line inside the hash) are still recognised.
+* `GET /v1/capabilities/video?model=MiniMax-H3` (any valid API key) returns the current allowed range (`resolutions`, `default_resolution`, `duration`, `max_reference_images`, `reference_audio`, `adaptive_ratio_without_image`, `policy_version`); `no-store`; other models get 404 `model_not_found`; no line or vendor names.
+* `/v1/models`: only administrators' keys still list the line names (to pick them for a test); ordinary keys see `MiniMax-H3` only. The console playground proxies the capability endpoint at `/api/v1/playground/capabilities/video` and builds its options from it.
+* Authorization: a group that lists `MiniMax-H3` in its custom model list and has a composite route for it also routes the two line names (`ExpandH3LineModels`, composite resolver reuse). No CRM change and no key rotation: the organization is authorized for `MiniMax-H3` only.
+
+### Go-live and rollback
+
+No migration, no new environment variable. Before operations picks a line the policy row does not exist, which is the previous behaviour. Roll the code back by deploying the previous image; a policy row that is left behind is ignored by the old code. A rollback while tasks submitted under a line name by the new code are still in flight leaves their organization-quota settlement validation failing until the new code is back, because the old code compares the stored reservation model with the line name; roll back before operations selects a line, or wait for the in-flight tasks to finish.

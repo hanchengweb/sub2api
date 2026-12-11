@@ -46,4 +46,4 @@ Content moderation and parameter classes do not fail over. No CompShare `RetCode
 
 **Both vendors unavailable.** A new H3 order with no schedulable account gets the unchanged error code `grok_media_no_eligible_account` with the message "视频生成暂时不可用，未扣积分，请稍后再试。" No reservation is made.
 
-**Lines.** `MiniMax-H3-CompShare` and `MiniMax-H3-Metaso` pin a request to one vendor (same canonical upstream request, price snapshot, settlement and refunds as `MiniMax-H3`). Routing, pausing one vendor with the account `model_mapping`, per-line specs and idempotency rules are in `docs/metaso-h3.md` ("Lines").
+**Lines.** Operations choose which vendor serves `MiniMax-H3` (CRM → `settings.h3_line_policy`; users never see or pick a vendor, the internal line names `MiniMax-H3-CompShare` / `MiniMax-H3-Metaso` are only input aliases). A line uses the same canonical upstream request, price snapshot, settlement and refunds as `MiniMax-H3`. Policy, routing, pausing one vendor with the account `model_mapping`, per-line specs and idempotency rules are in `docs/metaso-h3.md` ("Lines").

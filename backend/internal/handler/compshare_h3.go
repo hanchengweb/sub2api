@@ -75,7 +75,11 @@ func (h *OpenAIGatewayHandler) prepareCompShareH3(c *gin.Context, key *service.A
 		return h3PrepareResponded
 	}
 	result := &service.OpenAIForwardResult{RequestID: snap.RequestID, Model: snap.PublicModel(), BillingModel: service.CompShareH3Model, UpstreamModel: service.CompShareH3Model, VideoCount: 1, VideoResolution: snap.Resolution, VideoDurationSeconds: snap.Duration, CompShareH3: snap}
-	if err = h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{Result: result, APIKey: key, User: key.User, Account: account, APIKeyService: h.apiKeyService, RequestPayloadHash: snap.PayloadHash, InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: service.H3UpstreamPath(account), QuotaPlatform: service.QuotaPlatform(c.Request.Context(), key)}); err != nil {
+	// 用户可见的模型名恒为 MiniMax-H3；实际走了哪条线路只记在映射链里，管理员 DTO 才返回它，用来按线路看用量。
+	// UpstreamModel 保持 MiniMax-H3：它参与时长归一与账号定价规则匹配，改成线路名有计价风险。
+	usageInput := &service.OpenAIRecordUsageInput{Result: result, APIKey: key, User: key.User, Account: account, APIKeyService: h.apiKeyService, RequestPayloadHash: snap.PayloadHash, InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: service.H3UpstreamPath(account), QuotaPlatform: service.QuotaPlatform(c.Request.Context(), key)}
+	usageInput.ModelMappingChain = service.CompShareH3Model + "→" + snap.ActualLineModel()
+	if err = h.gatewayService.RecordUsage(ctx, usageInput); err != nil {
 		if isH3MediaQuotaError(err) {
 			mediaQuotaError(c, err)
 			return h3PrepareResponded
@@ -106,4 +110,15 @@ const h3IneligibleContextKey = "h3_vendor_ineligible"
 
 func isH3MediaQuotaError(err error) bool {
 	return errors.Is(err, service.ErrMediaQuotaExceeded) || errors.Is(err, service.ErrMediaQuotaConflict) || errors.Is(err, service.ErrMediaQuotaReview)
+}
+
+// writeH3RequestRejection 回给用户：请求超出当前线路能力（错误码 h3_spec_unsupported），或请求本身不合法。
+// 都发生在预留之前，没有预留、没扣积分。
+func (h *OpenAIGatewayHandler) writeH3RequestRejection(c *gin.Context, err error) {
+	var spec *service.H3SpecError
+	if errors.As(err, &spec) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "code": service.H3SpecUnsupportedCode, "message": spec.Message}})
+		return
+	}
+	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 }

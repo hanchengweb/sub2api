@@ -129,6 +129,19 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 
 	requestInfo := service.ParseGrokMediaRequest(contentType, body)
+	// MiniMax-H3 走哪条线路由运营在 CRM 配置，不由请求里写的名字决定（已装的旧版桌面端可能直接提交线路名）。
+	// 在入口解析一次并把请求体里的模型名改写成目标线路名，下游（规格校验、选账号、预留、回执）都以改写后的为准。
+	// 顺序：同一幂等键已有回执则沿用原线路 > 管理员测试头 > 运营策略；见 service.ResolveH3Line。
+	h3Line := ""
+	h3Resolved := false
+	var h3Resolution service.H3LineResolution
+	if endpoint == service.GrokMediaEndpointVideosGenerations && service.IsCompShareH3Model(requestInfo.Model) {
+		h3Resolution = h.gatewayService.ResolveH3Line(c.Request.Context(), apiKey, body, h3IdempotencyID(c), c.GetHeader(service.H3LineTestHeader))
+		h3Line = h3Resolution.Line
+		h3Resolved = true
+		body = service.H3BodyForLine(body, h3Line)
+		requestInfo = service.ParseGrokMediaRequest(contentType, body)
+	}
 	requestModel := requestInfo.Model
 	routingModel := service.NormalizeGrokMediaModelForEndpoint(endpoint, requestModel, requestInfo.HasInputImage())
 	if endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) == "" {
@@ -139,16 +152,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "request_id is required")
 		return
 	}
-	// H3 线路名（MiniMax-H3-CompShare / -Metaso）：规格不被这条线路支持的请求在提交前就拒绝并说明，
-	// 不预留、不扣积分，也不依赖账号是否在服务。旧名走原流程。
-	h3Line := ""
-	if endpoint == service.GrokMediaEndpointVideosGenerations && service.IsH3LineModel(requestModel) {
-		line, lineErr := service.ValidateH3LineRequest(body)
-		if lineErr != nil {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", lineErr.Error())
+	// 规格超出当前线路能力的新提交在提交前就拒绝并说明，不预留、不扣积分，也不依赖账号是否在服务。
+	// 同一幂等键已有回执的重放先按回执处理，不再核对规格：切线后不会把已经成功的任务误拒。
+	// 「自动」时按两条线路规格的并集核对：任何一家能接的请求都放行。
+	if h3Resolved && h3Resolution.Receipt == nil && h3Resolution.ReceiptErr == nil {
+		if specErr := service.ValidateH3Request(body, h3Line); specErr != nil {
+			h.writeH3RequestRejection(c, specErr)
 			return
 		}
-		h3Line = line
 	}
 
 	opsModel := requestModel
@@ -254,13 +265,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		unavailableMessage = "视频生成暂时不可用，未扣积分，请稍后再试。"
 	}
 	if h3Line != "" {
-		// 选了某条线路而它没有可用账号：明确说是这条线路，不悄悄换到另一家。此时没有预留，不扣积分。
+		// 运营指定的线路没有可用账号：不悄悄换到另一家，错误码为 h3_line_unavailable，文案不含线路名。此时没有预留，不扣积分。
 		unavailableCode, unavailableMessage = service.H3LineUnavailableCode, service.H3LineUnavailableMessage
 	}
 	replayRequestID := ""
 	var h3Failover *service.H3SubmissionFailoverError
 	if h3Generation {
-		receipt, receiptErr := h.gatewayService.FindCompShareH3Receipt(requestCtx, apiKey, body, h3IdempotencyID(c))
+		// 入口解析线路时已经按幂等键查过回执（同一个请求体），直接用，不再查一遍。
+		receipt, receiptErr := h3Resolution.Receipt, h3Resolution.ReceiptErr
 		if receiptErr != nil {
 			if errors.Is(receiptErr, service.ErrUsageBillingRequestConflict) {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", receiptErr.Error())
@@ -282,7 +294,11 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 		if ineligible, ok := c.Get(h3IneligibleContextKey); ok {
 			if cause, ok := ineligible.(error); ok {
-				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", cause.Error())
+				if specErr, ok := service.H3VendorIneligibleSpecError(cause); ok {
+					h.writeH3RequestRejection(c, specErr)
+				} else {
+					h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", cause.Error())
+				}
 				return true
 			}
 		}
@@ -438,7 +454,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
-		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && (!account.IsH3VideoAccount() || (h3Line != "" && !service.H3AccountServesLine(account, h3Line))) {
+		// 线路核对只对新提交做：重放与继续提交回到回执绑定的账号，线路后来被停接也不该把它挡回选号循环。
+		if endpoint.IsGenerationRequest() && service.IsCompShareH3Model(requestModel) && (!account.IsH3VideoAccount() || (replayRequestID == "" && h3Line != "" && !service.H3AccountServesLine(account, h3Line))) {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}

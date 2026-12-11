@@ -278,6 +278,7 @@ import {
   pushConversation,
   removeConversation as removeRemoteConversation,
   uploadReferenceImage,
+  getVideoCapabilities,
   REFERENCE_IMAGE_MAX_BYTES,
   REFERENCE_IMAGE_TYPES,
   type ChatMessage,
@@ -298,7 +299,7 @@ import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCredits } from '@/utils/format'
 import { resolveModelVendor } from '@/utils/modelVendor'
 import { resolveModelLabel } from '@/utils/modelDisplayName'
-import { H3_AUTO_LINE_LABEL, H3_MODEL, h3LineOf, h3SpecsOf, isH3Model, isLegacyH3Name } from '@/utils/h3Lines'
+import { H3_FALLBACK_SPECS, h3SpecsFromCapabilities, isH3LineName, isH3Model, type H3Specs } from '@/utils/h3Lines'
 import { BILLING_MODE_TOKEN } from '@/constants/channel'
 
 const { t } = useI18n()
@@ -372,7 +373,6 @@ const H3_RESOLUTIONS = [
   { value: '2k', label: '2K' },
   { value: '4k', label: '4K' }
 ]
-const H3_MIN_SECONDS = 4
 const H3_ASPECT_OPTIONS = ['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16']
 
 /**
@@ -534,10 +534,17 @@ const supportsQuality = computed(() => {
 })
 
 const isH3 = computed(() => mode.value === 'video' && isH3Model(selectedModel.value))
-// 两条线路各自支持的规格不同（秘塔没有 4K、最长 15 秒），只列该线路支持的选项。
-const h3Specs = computed(() => h3SpecsOf(selectedModel.value))
+// H3 的清晰度与时长随运营当前配置变化：选项取自网关的能力接口，取不到时先给最宽的一组，超出范围由网关提交前拒绝。
+const h3Specs = ref<H3Specs>(H3_FALLBACK_SPECS)
 const h3Resolutions = computed(() => H3_RESOLUTIONS.filter((r) => h3Specs.value.resolutions.includes(r.value)))
-const h3Durations = computed(() => Array.from({ length: h3Specs.value.maxSeconds - H3_MIN_SECONDS + 1 }, (_, index) => index + H3_MIN_SECONDS))
+const h3Durations = computed(() => Array.from({ length: h3Specs.value.maxSeconds - h3Specs.value.minSeconds + 1 }, (_, index) => index + h3Specs.value.minSeconds))
+let h3SpecsLoading: Promise<void> | null = null
+function loadH3Specs(): Promise<void> {
+  h3SpecsLoading ??= getVideoCapabilities()
+    .then((caps) => { h3Specs.value = h3SpecsFromCapabilities(caps) })
+    .finally(() => { h3SpecsLoading = null })
+  return h3SpecsLoading
+}
 const resolutionOptions = computed(() => mode.value === 'video' ? isH3.value ? h3Resolutions.value : VIDEO_RESOLUTIONS : IMAGE_RESOLUTIONS)
 const durationOptions = computed(() => isH3.value ? h3Durations.value : VIDEO_DURATIONS)
 const aspectOptions = computed(() => isH3.value ? H3_ASPECT_OPTIONS : ASPECT_OPTIONS)
@@ -549,8 +556,7 @@ const aspectOptions = computed(() => isH3.value ? H3_ASPECT_OPTIONS : ASPECT_OPT
  * 改了定价就会对不上。对话模式按 token 计费，发之前算不出来，所以改成报单价。
  */
 const costHint = computed(() => {
-  // H3 线路没有自己的价格行时读 MiniMax-H3 那一行：两条线路与旧名同价。
-  const entry = pricingByModel.value.get(selectedModel.value) ?? (h3LineOf(selectedModel.value) ? pricingByModel.value.get(H3_MODEL) : undefined)
+  const entry = pricingByModel.value.get(selectedModel.value)
   if (!entry) return ''
   const { model: m, rate } = entry
 
@@ -659,19 +665,12 @@ const modeModels = computed(() => {
 })
 
 /**
- * 下拉里给用户挑的模型。H3 已经列出优云、秘塔两条线路时不再同时显示旧名 MiniMax-H3
- * （接口和 /v1/models 里旧名照常保留，老客户端要用）；当前选中的正是旧名时保留它，
- * 免得会话里记的模型从下拉里消失。
+ * 下拉里给用户挑的模型。H3 的线路名只会出现在管理员密钥的模型列表里，用户不选线路
+ * （运营在后台配置），所以一律不列出，只留 MiniMax-H3。
  */
-const availableModels = computed(() => {
-  const list = modeModels.value
-  if (mode.value !== 'video' || !list.some((m) => h3LineOf(m))) return list
-  return list.filter((m) => !isLegacyH3Name(m) || m === selectedModel.value)
-})
+const availableModels = computed(() => modeModels.value.filter((m) => !isH3LineName(m)))
 
-/** 展示名：线路带优云/秘塔；已列出线路时，保留的旧名写成「自动选择线路」。 */
 function modelLabel(m: string): string {
-  if (isLegacyH3Name(m) && modeModels.value.some((x) => h3LineOf(x))) return H3_AUTO_LINE_LABEL
   return resolveModelLabel(m)
 }
 
@@ -860,6 +859,8 @@ async function submit() {
     // 不要把 "Insufficient account balance" 这句英文原文丢给用户。
     const needsTopUp = isInsufficientBalance(err)
     const unknown = err instanceof Error && (err as Error & { code?: string }).code === 'h3_submission_unknown'
+    // 运营刚切过线路、选项还是旧的：网关提交前拒绝（没扣积分），顺手把选项刷新到当前范围。
+    if (err instanceof Error && (err as Error & { code?: string }).code === 'h3_spec_unsupported' && isH3.value) void loadH3Specs()
     appendMessage(conv, {
       id: newId(),
       role: 'assistant',
@@ -1153,14 +1154,22 @@ watch([mode, availableModels], () => {
 watch([mode, selectedModel], () => {
   const allowed = resolutionOptions.value.map((r) => r.value)
   if (isH3.value) {
-    resolution.value = '768p'
-    videoDuration.value = 5
+    resolution.value = h3Specs.value.defaultResolution
+    videoDuration.value = Math.min(Math.max(5, h3Specs.value.minSeconds), h3Specs.value.maxSeconds)
     aspectRatio.value = '16:9'
   } else {
     if (!allowed.includes(resolution.value)) resolution.value = allowed[0]
     if (!VIDEO_DURATIONS.includes(videoDuration.value)) videoDuration.value = 8
     if (!(ASPECT_OPTIONS as readonly string[]).includes(aspectRatio.value)) aspectRatio.value = '1:1'
   }
+})
+
+// 选中 H3 时取当前能接的参数；运营切线后选项变了，已选的值要落回合法范围内。
+watch(isH3, (on) => { if (on) void loadH3Specs() }, { immediate: true })
+watch(h3Specs, (specs) => {
+  if (!isH3.value) return
+  if (!specs.resolutions.includes(resolution.value)) resolution.value = specs.defaultResolution
+  videoDuration.value = Math.min(Math.max(videoDuration.value, specs.minSeconds), specs.maxSeconds)
 })
 
 /**
@@ -1224,7 +1233,7 @@ onMounted(async () => {
   if (activeConversation.value && !wantedMode) mode.value = activeConversation.value.mode
   await loadModels()
   const wantedModel = String(route.query.model ?? '')
-  if (wantedModel && modeModels.value.includes(wantedModel)) {
+  if (wantedModel && availableModels.value.includes(wantedModel)) {
     selectedModel.value = wantedModel
   }
 

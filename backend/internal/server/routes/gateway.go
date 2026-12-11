@@ -191,6 +191,8 @@ func RegisterGatewayRoutes(
 	gateway.Use(mediaQuota)
 	gateway.GET("/organization/media-quota", h.OpenAIGateway.OrganizationMediaQuota)
 	gateway.GET("/organization/media-quota/video-rule", organizationVideoQuotaRuleHandler(compositeResolver, settingService))
+	// 视频参数的合法范围随运营配置的线路变化；桌面端与租户据此只给用户合法的选项（线路名不会出现在里面）。
+	gateway.GET("/capabilities/video", h3VideoCapabilitiesHandler(settingService))
 	gateway.Use(requireGroupAnthropic)
 	{
 		// /v1/messages: auto-route based on group platform

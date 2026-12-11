@@ -254,3 +254,33 @@ func TestUsageLogFromService_PreservesHistoricalMissingImageSize(t *testing.T) {
 func f64Ptr(value float64) *float64 {
 	return &value
 }
+
+// 上线前的 H3 用量记录里模型名是线路名：用户 DTO 一律显示 MiniMax-H3；管理员 DTO 保留线路信息，用来按线路看用量。
+func TestUsageLogFromService_ShowsOnlyMiniMaxH3ToUsers(t *testing.T) {
+	t.Parallel()
+
+	chain := "MiniMax-H3→" + service.H3LineMetasoModel
+	for name, log := range map[string]*service.UsageLog{
+		"old line-named record":       {RequestID: "r1", Model: service.H3LineMetasoModel, RequestedModel: service.H3LineMetasoModel},
+		"old record, no requested":    {RequestID: "r2", Model: service.H3LineCompShareModel},
+		"new record with mapping":     {RequestID: "r3", Model: service.CompShareH3Model, RequestedModel: service.CompShareH3Model, ModelMappingChain: &chain},
+		"line name only in the chain": {RequestID: "r4", Model: service.CompShareH3Model, ModelMappingChain: &chain},
+	} {
+		t.Run(name, func(t *testing.T) {
+			user := UsageLogFromService(log)
+			require.Equal(t, service.CompShareH3Model, user.Model)
+			encoded, err := json.Marshal(user)
+			require.NoError(t, err)
+			require.NotContains(t, string(encoded), "Metaso")
+			require.NotContains(t, string(encoded), "CompShare")
+			require.NotContains(t, string(encoded), "model_mapping_chain")
+		})
+	}
+
+	admin := UsageLogFromServiceAdmin(&service.UsageLog{RequestID: "r5", Model: service.CompShareH3Model, RequestedModel: service.CompShareH3Model, ModelMappingChain: &chain})
+	require.NotNil(t, admin.ModelMappingChain)
+	require.Equal(t, chain, *admin.ModelMappingChain, "admins still see which line served it")
+
+	other := UsageLogFromService(&service.UsageLog{RequestID: "r6", Model: "kling-v3", RequestedModel: "kling-v3"})
+	require.Equal(t, "kling-v3", other.Model, "other models are untouched")
+}

@@ -5,7 +5,7 @@ import { nextTick } from 'vue'
 import PlaygroundView from '../PlaygroundView.vue'
 import Select from '@/components/common/Select.vue'
 
-const { listModels, streamChat, createImageTask, getImageTask, createVideoTask, getVideoTask, getModelPlaza, refreshUser, fetchMediaBlob, authUser, appSettings } =
+const { listModels, streamChat, createImageTask, getImageTask, createVideoTask, getVideoTask, getVideoCapabilities, getModelPlaza, refreshUser, fetchMediaBlob, authUser, appSettings } =
   vi.hoisted(() => ({
     listModels: vi.fn(),
     streamChat: vi.fn(),
@@ -13,6 +13,7 @@ const { listModels, streamChat, createImageTask, getImageTask, createVideoTask, 
     getImageTask: vi.fn(),
     createVideoTask: vi.fn(),
     getVideoTask: vi.fn(),
+    getVideoCapabilities: vi.fn(),
     getModelPlaza: vi.fn(),
     refreshUser: vi.fn(),
     fetchMediaBlob: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock('@/api/playground', async () => {
     getImageTask,
     createVideoTask,
     getVideoTask,
+    getVideoCapabilities,
     fetchMediaBlob,
   }
 })
@@ -62,6 +64,17 @@ vi.mock('vue-i18n', async () => {
     useI18n: () => ({ t: (key: string, params?: { total?: string }) => key === 'playground.costVideo' ? `${key}:${params?.total}` : key }),
   }
 })
+
+/** 网关 GET /v1/capabilities/video 的响应：秘塔线路没有 4K、最长 15 秒；优云与自动（并集）是五档、4 到 30 秒。 */
+function h3Caps(line: 'metaso' | 'compshare' | 'auto') {
+  const metaso = line === 'metaso'
+  return {
+    model: 'MiniMax-H3', policy_version: 1, default_resolution: '768P',
+    resolutions: metaso ? ['480P', '768P', '1080P', '2K'] : ['480P', '768P', '1080P', '2K', '4K'],
+    duration: { min: 4, max: metaso ? 15 : 30 }, max_reference_images: metaso ? 5 : null,
+    reference_audio: !metaso, adaptive_ratio_without_image: !metaso
+  }
+}
 
 const AppLayoutStub = { template: '<div><slot /></div>' }
 const RouterLinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
@@ -120,6 +133,8 @@ beforeEach(() => {
   authUser.balance = 1000
   appSettings.payment_enabled = true
   refreshUser.mockResolvedValue({})
+  // 没配线路（auto）时能力接口给两条线路的并集。
+  getVideoCapabilities.mockResolvedValue(h3Caps('auto'))
   fetchMediaBlob.mockResolvedValue(new Blob(['image'], { type: 'image/png' }))
   URL.createObjectURL = vi.fn(() => 'blob:authenticated-result')
   URL.revokeObjectURL = vi.fn()
@@ -409,9 +424,9 @@ describe('PlaygroundView 参数与费用预估', () => {
     expect(param('Duration').props('options').map((o: { value: number }) => o.value)).toEqual([6, 8, 10, 12, 15, 20, 25, 30])
   })
 
-  it('H3 两条线路各自只列自己支持的规格，价格读 MiniMax-H3 那一行', async () => {
-    listModels.mockResolvedValue(['MiniMax-H3', 'MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
-    // 广场里只有 MiniMax-H3 一行价：两条线路与旧名同价，后台不配三份。
+  it('H3 的清晰度与时长取自网关能力接口：运营配到秘塔就没有 4K、最长 15 秒，选项里不出现线路', async () => {
+    listModels.mockResolvedValue(['MiniMax-H3'])
+    getVideoCapabilities.mockResolvedValue(h3Caps('metaso'))
     getModelPlaza.mockResolvedValue({ groups: [{ rate_multiplier: 1, models: [{
       name: 'MiniMax-H3', pricing: null, video_pricing: {
         price_per_second_480p: 5, price_per_second_720p: null, price_per_second_768p: 10,
@@ -423,63 +438,76 @@ describe('PlaygroundView 参数与费用预估', () => {
     await flushPromises()
     await switchTo(wrapper, 'playground.modeVideo')
     const param = (label: string) => wrapper.findAllComponents(Select).find(sel => sel.props('ariaLabel') === `playground.param${label}`)!
-    const pick = async (text: string) => {
-      await wrapper.get('[data-testid="model-select"]').trigger('click')
-      await wrapper.findAll('[data-testid="model-option"]').find(option => option.text().includes(text))!.trigger('click')
-      await flushPromises()
-    }
     const values = (label: string) => param(label).props('options').map((o: { value: unknown }) => o.value)
 
-    // 列出了两条线路就不再同时显示旧名；接口里的旧名照常保留，这里只是下拉不再给用户挑。
-    expect(await modelOptionIds(wrapper)).toEqual(['MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
-    await pick('MiniMax H3（秘塔）')
+    expect(getVideoCapabilities).toHaveBeenCalled()
     expect(values('Resolution')).toEqual(['480p', '768p', '1080p', '2k'])
     expect(values('Duration')).toEqual(Array.from({ length: 12 }, (_, index) => index + 4))
+    expect(param('Resolution').props('modelValue')).toBe('768p')
     expect(wrapper.text()).toContain('playground.costVideo:50')
+    expect(wrapper.text()).not.toMatch(/优云|秘塔|CompShare|Metaso/)
     await send(wrapper, '海边日落')
-    expect(createVideoTask).toHaveBeenLastCalledWith('MiniMax-H3-Metaso', '海边日落', expect.objectContaining({ resolution: '768p', duration: 5 }))
-
-    await pick('MiniMax H3（优云）')
-    expect(values('Resolution')).toEqual(['480p', '768p', '1080p', '2k', '4k'])
-    expect(values('Duration')).toEqual(Array.from({ length: 27 }, (_, index) => index + 4))
-    expect(wrapper.text()).toContain('playground.costVideo:50')
-    await send(wrapper, '海边日落')
-    expect(createVideoTask).toHaveBeenLastCalledWith('MiniMax-H3-CompShare', '海边日落', expect.objectContaining({ resolution: '768p', duration: 5 }))
+    expect(createVideoTask).toHaveBeenLastCalledWith('MiniMax-H3', '海边日落', expect.objectContaining({ resolution: '768p', duration: 5 }))
   })
 
-  it('控制台里当前设置正是旧名 H3 时保留它，写成自动选择线路；挑了线路后旧名不再出现', async () => {
-    routeStub.query = { mode: 'video', model: 'MiniMax-H3' }
-    try {
-      listModels.mockResolvedValue(['MiniMax-H3', 'MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
-      getModelPlaza.mockResolvedValue({ groups: [] })
-      const wrapper = mountView()
-      await flushPromises()
-      expect(wrapper.get('h2').text()).toBe('MiniMax H3（自动选择线路）')
-      const labels = async () => {
-        await wrapper.get('[data-testid="model-select"]').trigger('click')
-        const found = wrapper.findAll('[data-testid="model-option-label"]').map((o) => o.text())
-        await wrapper.get('[data-testid="model-select"]').trigger('click')
-        return found
-      }
-      expect(await modelOptionIds(wrapper)).toEqual(['MiniMax-H3', 'MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
-      expect(await labels()).toEqual(['MiniMax H3（自动选择线路）', 'MiniMax H3（优云）', 'MiniMax H3（秘塔）'])
-      await wrapper.get('[data-testid="model-select"]').trigger('click')
-      await wrapper.findAll('[data-testid="model-option"]').find((option) => option.text().includes('优云'))!.trigger('click')
-      await flushPromises()
-      expect(await modelOptionIds(wrapper)).toEqual(['MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
-    } finally {
-      routeStub.query = {}
-    }
-  })
-
-  it('没有列出线路时旧名照常显示，不改名字', async () => {
+  it('取不到能力接口时先给两条线路的并集，超出范围由网关提交前拒绝', async () => {
     listModels.mockResolvedValue(['MiniMax-H3'])
+    getVideoCapabilities.mockResolvedValue(null)
+    getModelPlaza.mockResolvedValue({ groups: [] })
+    const wrapper = mountView()
+    await flushPromises()
+    await switchTo(wrapper, 'playground.modeVideo')
+    const param = (label: string) => wrapper.findAllComponents(Select).find(sel => sel.props('ariaLabel') === `playground.param${label}`)!
+    expect(param('Resolution').props('options').map((o: { value: string }) => o.value)).toEqual(['480p', '768p', '1080p', '2k', '4k'])
+    expect(param('Duration').props('options').map((o: { value: number }) => o.value)).toEqual(Array.from({ length: 27 }, (_, index) => index + 4))
+  })
+
+  it('网关因线路规格拒绝提交后刷新选项，已选的值落回合法范围（没扣积分）', async () => {
+    listModels.mockResolvedValue(['MiniMax-H3'])
+    getVideoCapabilities.mockResolvedValue(h3Caps('compshare'))
+    getModelPlaza.mockResolvedValue({ groups: [] })
+    const wrapper = mountView()
+    await flushPromises()
+    await switchTo(wrapper, 'playground.modeVideo')
+    const param = (label: string) => wrapper.findAllComponents(Select).find(sel => sel.props('ariaLabel') === `playground.param${label}`)!
+    param('Resolution').vm.$emit('update:modelValue', '4k')
+    param('Duration').vm.$emit('update:modelValue', 30)
+    await nextTick()
+
+    // 这时运营已切到秘塔：提交被网关拒绝，选项随即刷新。
+    getVideoCapabilities.mockResolvedValue(h3Caps('metaso'))
+    createVideoTask.mockRejectedValue(Object.assign(new Error('当前视频清晰度最高支持 2K，请改选 480P、768P、1080P 或 2K 后重试。未扣积分。'), { code: 'h3_spec_unsupported' }))
+    await send(wrapper, '海边日落')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('当前视频清晰度最高支持 2K')
+    expect(param('Resolution').props('options').map((o: { value: string }) => o.value)).toEqual(['480p', '768p', '1080p', '2k'])
+    expect(param('Resolution').props('modelValue')).toBe('768p')
+    expect(param('Duration').props('modelValue')).toBe(15)
+  })
+
+  it('模型列表里出现的线路名（管理员密钥）不列出，也不单独显示线路', async () => {
+    listModels.mockResolvedValue(['MiniMax-H3', 'MiniMax-H3-CompShare', 'MiniMax-H3-Metaso'])
     getModelPlaza.mockResolvedValue({ groups: [] })
     const wrapper = mountView()
     await flushPromises()
     await switchTo(wrapper, 'playground.modeVideo')
     expect(await modelOptionIds(wrapper)).toEqual(['MiniMax-H3'])
     expect(wrapper.get('h2').text()).toBe('MiniMax-H3')
+    expect(wrapper.text()).not.toMatch(/优云|秘塔|CompShare|Metaso/)
+  })
+
+  it('从链接带进来的旧线路名不会被选中', async () => {
+    routeStub.query = { mode: 'video', model: 'MiniMax-H3-Metaso' }
+    try {
+      listModels.mockResolvedValue(['MiniMax-H3', 'MiniMax-H3-Metaso'])
+      getModelPlaza.mockResolvedValue({ groups: [] })
+      const wrapper = mountView()
+      await flushPromises()
+      expect(wrapper.get('h2').text()).toBe('MiniMax-H3')
+    } finally {
+      routeStub.query = {}
+    }
   })
 
   it('H3 未配置选中档位价格时不拿其他分辨率的价格预估', async () => {

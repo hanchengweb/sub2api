@@ -1,75 +1,75 @@
 /**
- * MiniMax H3 的三个对外名字：
+ * MiniMax H3 在用户面前只有一个名字：MiniMax-H3。
  *
- *   MiniMax-H3            旧名：按账号优先级用，明确没建单才换另一家上游。
- *   MiniMax-H3-CompShare  只走优云（显示「MiniMax H3（优云）」）。
- *   MiniMax-H3-Metaso     只走秘塔（显示「MiniMax H3（秘塔）」）。
- *
- * 网关按名字精确匹配（backend/internal/service/h3_lines.go），这里与之保持一致；
- * 价格两条线路与旧名相同，广场里只配 MiniMax-H3 那一行。
+ * 走哪条上游线路由运营在后台配置，用户看不到也选不了。网关仍把两个旧线路名当输入别名接受
+ * （老版本桌面端会一直提交它们），所以这里要能认出它们，但绝不展示、不让用户选。
+ * 视频参数（清晰度、时长）取自网关 GET /v1/capabilities/video，不在前端内置规格表。
  */
 export const H3_MODEL = 'MiniMax-H3'
-export const H3_LINE_COMPSHARE = 'MiniMax-H3-CompShare'
-export const H3_LINE_METASO = 'MiniMax-H3-Metaso'
-
-export type H3Line = 'compshare' | 'metaso'
+const H3_LINE_COMPSHARE = 'MiniMax-H3-CompShare'
+const H3_LINE_METASO = 'MiniMax-H3-Metaso'
 
 /** 旧名（含历史上写过的 -lite 变体）；大小写不敏感，与此前各处的写法一致。 */
 const H3_LEGACY_NAME = /^minimax-h3(?:-lite)?$/i
 
-/** 线路名只认字面一致，与网关一致。 */
-export function h3LineOf(model: string): H3Line | null {
+/** 是不是线路名（只认字面一致，与网关一致）。线路名只可能出现在管理员密钥的模型列表里，控制台一律忽略。 */
+export function isH3LineName(model: string): boolean {
   const name = model.trim()
-  if (name === H3_LINE_COMPSHARE) return 'compshare'
-  if (name === H3_LINE_METASO) return 'metaso'
-  return null
+  return name === H3_LINE_COMPSHARE || name === H3_LINE_METASO
 }
 
-/** 是不是 H3（旧名或任一线路）：决定走 H3 的参数、幂等键与定价口径。 */
+/** 是不是 H3（旧名或任一线路名）：决定走 H3 的参数、幂等键与定价口径。 */
 export function isH3Model(model: string): boolean {
-  return H3_LEGACY_NAME.test(model.trim()) || h3LineOf(model) !== null
+  return H3_LEGACY_NAME.test(model.trim()) || isH3LineName(model)
 }
 
-/** 线路名的展示名；旧名与其他模型返回空串。 */
+/** 线路名的展示名：就是 MiniMax H3，不带线路；其他模型返回空串。 */
 export function h3DisplayName(model: string): string {
-  switch (h3LineOf(model)) {
-    case 'compshare':
-      return 'MiniMax H3（优云）'
-    case 'metaso':
-      return 'MiniMax H3（秘塔）'
-    default:
-      return ''
-  }
+  return isH3LineName(model) ? 'MiniMax H3' : ''
 }
 
-/** 旧名（含 -lite 变体）本身，不含线路名。 */
-export function isLegacyH3Name(model: string): boolean {
-  return H3_LEGACY_NAME.test(model.trim())
-}
-
-/** 控制台里旧名在「已经列出线路」时的展示名：它由网关按优先级自动选一家。 */
-export const H3_AUTO_LINE_LABEL = 'MiniMax H3（自动选择线路）'
-
-/** 取价用的名字：线路没有自己的价格行时读 MiniMax-H3 那一行。 */
-export function h3PricingFallbackName(model: string): string {
-  return h3LineOf(model) ? H3_MODEL : model
+/** 网关 GET /v1/capabilities/video 的响应。 */
+export interface VideoCapabilities {
+  model: string
+  policy_version: number
+  resolutions: string[]
+  default_resolution: string
+  duration: { min: number; max: number }
+  max_reference_images: number | null
+  reference_audio: boolean
+  adaptive_ratio_without_image: boolean
 }
 
 export interface H3Specs {
-  /** 该线路支持的清晰度，小写，与请求里的写法一致。 */
+  /** 当前支持的清晰度，小写，与请求里的写法一致。 */
   resolutions: string[]
+  defaultResolution: string
+  minSeconds: number
   maxSeconds: number
 }
 
-const ALL_RESOLUTIONS = ['480p', '768p', '1080p', '2k', '4k']
-
 /**
- * 各条线路支持的规格。秘塔没有 4K，时长最多 15 秒（超过 15 秒秘塔整单价格翻倍，网关在提交前拒绝）；
- * 优云与旧名一致：五档清晰度，4 到 30 秒。
+ * 取不到能力接口时的选项：两条线路的并集。选了当前线路不接的参数，网关会在提交前拒绝并说明（不扣积分）。
  */
-export function h3SpecsOf(model: string): H3Specs {
-  if (h3LineOf(model) === 'metaso') {
-    return { resolutions: ALL_RESOLUTIONS.filter((r) => r !== '4k'), maxSeconds: 15 }
+export const H3_FALLBACK_SPECS: H3Specs = {
+  resolutions: ['480p', '768p', '1080p', '2k', '4k'],
+  defaultResolution: '768p',
+  minSeconds: 4,
+  maxSeconds: 30
+}
+
+/** 能力接口的响应换成控制台用的选项；字段缺失或不合理时整体退回并集。 */
+export function h3SpecsFromCapabilities(caps: VideoCapabilities | null | undefined): H3Specs {
+  if (!caps || !Array.isArray(caps.resolutions) || caps.resolutions.length === 0) return H3_FALLBACK_SPECS
+  const min = Number(caps.duration?.min)
+  const max = Number(caps.duration?.max)
+  if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) return H3_FALLBACK_SPECS
+  const resolutions = caps.resolutions.map((r) => String(r).toLowerCase())
+  const wanted = String(caps.default_resolution || '').toLowerCase()
+  return {
+    resolutions,
+    defaultResolution: resolutions.includes(wanted) ? wanted : resolutions[0],
+    minSeconds: min,
+    maxSeconds: max
   }
-  return { resolutions: [...ALL_RESOLUTIONS], maxSeconds: 30 }
 }

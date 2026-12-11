@@ -139,10 +139,16 @@ func TestH3SubmissionClassificationKeepsCompShareBehaviorAndNeverRetriesUnknown(
 	for status, want := range map[int]h3SubmissionOutcome{400: h3SubmissionReject, 422: h3SubmissionReject, 401: h3SubmissionFailover, 403: h3SubmissionFailover, 429: h3SubmissionFailover, 402: h3SubmissionUnknown, 500: h3SubmissionUnknown, 502: h3SubmissionUnknown, 504: h3SubmissionUnknown, 302: h3SubmissionUnknown} {
 		require.Equal(t, want, h3ClassifySubmission(compshare, status), "compshare %d", status)
 	}
-	status, code, _ := h3SubmissionRejection(compshare, 429)
+	// 优云的拒绝保留原来的 HTTP 状态；错误码与文案不再带上游名字，也不再是英文。
+	status, code, message := h3SubmissionRejection(compshare, 429)
 	require.Equal(t, 429, status)
-	require.Equal(t, "compshare_submission_rejected", code)
-	status, code, message := h3SubmissionRejection(metaso, 402)
+	require.Equal(t, "h3_request_rejected", code)
+	require.Equal(t, h3MsgParams, message)
+	for _, word := range []string{"CompShare", "Metaso", "优云", "秘塔"} {
+		require.NotContains(t, message, word)
+		require.NotContains(t, code, word)
+	}
+	status, code, message = h3SubmissionRejection(metaso, 402)
 	require.Equal(t, 503, status)
 	require.Equal(t, "h3_upstream_unavailable", code)
 	require.NotContains(t, message, "402")

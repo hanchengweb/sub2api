@@ -226,6 +226,11 @@ type h3Fixture struct {
 	cfg *config.Config
 	// 证据：每个请求结束时写进运维错误记录的上游事件，以及结构化日志（slog 与 zap）的全部输出。
 	evidence *h3Evidence
+	// 请求用的密钥（测试可改它的所有者角色）、网关处理器与网关服务。
+	apiKey   *service.APIKey
+	handler  *OpenAIGatewayHandler
+	gateway  *service.OpenAIGatewayService
+	settings *service.SettingService
 }
 
 type h3Evidence struct {
@@ -275,6 +280,12 @@ const h3MetasoAccountID, h3CompShareAccountID = int64(951), int64(952)
 
 func newH3Fixture(t *testing.T, metasoPriority, compSharePriority int) *h3Fixture {
 	t.Helper()
+	return newH3FixtureWithSettings(t, metasoPriority, compSharePriority, nil)
+}
+
+// newH3FixtureWithSettings 与 newH3Fixture 相同，另把设置服务接进网关（线路策略从 settings 读）。
+func newH3FixtureWithSettings(t *testing.T, metasoPriority, compSharePriority int, settings *service.SettingService) *h3Fixture {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	groupID := int64(904)
 	account := func(id int64, name, baseURL string, priority int) service.Account {
@@ -296,7 +307,7 @@ func newH3Fixture(t *testing.T, metasoPriority, compSharePriority int) *h3Fixtur
 	gateway := service.NewOpenAIGatewayService(
 		accounts, h3UsageLogs{}, receipts, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCache, upstream,
-		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, settings, nil,
 	)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
@@ -333,7 +344,7 @@ func newH3Fixture(t *testing.T, metasoPriority, compSharePriority int) *h3Fixtur
 	router.POST("/openai/v1/videos/generations", h.GrokVideoGeneration)
 	router.GET("/openai/v1/videos/:request_id", h.GrokVideoStatus)
 	router.GET("/openai/v1/videos/:request_id/content", h.GrokVideoContent)
-	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, evidence: evidence, cfg: cfg, cleanup: func() {
+	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, evidence: evidence, cfg: cfg, apiKey: apiKey, handler: h, gateway: gateway, settings: settings, cleanup: func() {
 		slog.SetDefault(previousSlog)
 		billingCache.Stop()
 	}}
@@ -481,7 +492,7 @@ func TestH3AllUpstreamsRejectReleasesEveryReservation(t *testing.T) {
 	recorder := f.post("job-3", h3TextBody)
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
-	require.Equal(t, "compshare_submission_rejected", gjson.Get(recorder.Body.String(), "error.code").String())
+	require.Equal(t, "h3_request_rejected", gjson.Get(recorder.Body.String(), "error.code").String())
 	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/video_generation", "POST cp.compshare.cn/minimax/v2/video_generation"}, f.upstream.hostPaths())
 	receipts := f.receipts.receipts()
 	require.Len(t, receipts, 2)
