@@ -467,6 +467,11 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 
 	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
 	requestModel := requestInfo.Model
+	if endpoint == GrokMediaEndpointVideoStatus && resp.StatusCode == http.StatusNotImplemented && isToAPIsVideoAccount(account) {
+		// ToAPI 兼容路由对已出片的任务固定回 501，不是任务终态：改查 generations 路由回答，
+		// 不走下面的上游错误处理（它会把账号临时下线）。
+		return s.forwardToAPIsVideoStatusFromGenerations(ctx, c, account, token, requestID, resp, startTime), nil
+	}
 	if resp.StatusCode >= 400 {
 		return s.handleGrokMediaErrorResponse(ctx, resp, c, account, requestIDHeader, requestModel)
 	}
@@ -568,7 +573,14 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	statusRequestID := firstNonEmpty(statusResp.Header.Get("x-request-id"), statusResp.Header.Get("xai-request-id"))
-	if statusResp.StatusCode >= 300 {
+	// ToAPI 兼容路由对已出片的任务回 501，但它的 /content 仍能下载：先问 generations 路由任务是否已完成，
+	// 已完成就跳过状态正文，直接取成片；其他结论按原来的处理。
+	toAPIsCompleted := statusResp.StatusCode == http.StatusNotImplemented && isToAPIsVideoAccount(account) &&
+		s.toAPIsVideoGenerationCompleted(ctx, account, token, requestID)
+	if toAPIsCompleted {
+		_ = statusResp.Body.Close()
+	}
+	if statusResp.StatusCode >= 300 && !toAPIsCompleted {
 		defer func() { _ = statusResp.Body.Close() }()
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if statusResp.StatusCode < 400 {
@@ -585,19 +597,22 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		}
 		return s.handleGrokMediaErrorResponse(ctx, statusResp, c, account, statusRequestID, "")
 	}
-	onTooLarge := TooLargeWriter(openAITooLargeError)
-	if account.IsH3VideoAccount() {
-		// H3 的状态核对读到超限正文时由下面回可重试的 503，不在这里先写 502。
-		onTooLarge = nil
-	}
-	statusBody, err := ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, onTooLarge)
-	_ = statusResp.Body.Close()
-	if err != nil {
-		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+	var statusBody []byte
+	if !toAPIsCompleted {
+		onTooLarge := TooLargeWriter(openAITooLargeError)
 		if account.IsH3VideoAccount() {
-			return nil, answerH3ContentUnavailable(c, err)
+			// H3 的状态核对读到超限正文时由下面回可重试的 503，不在这里先写 502。
+			onTooLarge = nil
 		}
-		return nil, err
+		statusBody, err = ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, onTooLarge)
+		_ = statusResp.Body.Close()
+		if err != nil {
+			SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+			if account.IsH3VideoAccount() {
+				return nil, answerH3ContentUnavailable(c, err)
+			}
+			return nil, err
+		}
 	}
 
 	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
