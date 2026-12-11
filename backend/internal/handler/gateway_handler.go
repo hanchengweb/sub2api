@@ -1027,15 +1027,18 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		platform = forcedPlatform
 	}
 
+	// H3 线路名只给管理员的密钥看（用于单线路测试），其他人只会看到 MiniMax-H3。
+	hideH3Lines := !h3LineNamesVisible(apiKey)
+
 	if platform == service.PlatformComposite {
 		availableModels := h.compositeAvailableModels(c.Request.Context(), groupID)
 		if apiKey != nil && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
 			availableModels = filterModelsByCustomList(availableModels, defaultModelIDsForPlatform(service.PlatformComposite), apiKey.Group.ModelsListConfig.Models)
-			writeCustomModelsList(c, service.PlatformComposite, availableModels)
+			writeCustomModelsList(c, service.PlatformComposite, withoutH3LineModels(availableModels, hideH3Lines))
 			return
 		}
 		if len(availableModels) > 0 {
-			writeModelsList(c, service.PlatformComposite, availableModels)
+			writeModelsList(c, service.PlatformComposite, withoutH3LineModels(availableModels, hideH3Lines))
 			return
 		}
 		writeModelsList(c, service.PlatformComposite, defaultModelIDsForPlatform(service.PlatformComposite))
@@ -1047,12 +1050,12 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
 		fallbackModels := defaultModelIDsForPlatform(platform)
 		availableModels = filterModelsByCustomList(customModelsListSource(platform, availableModels, fallbackModels), fallbackModels, apiKey.Group.ModelsListConfig.Models)
-		writeCustomModelsList(c, platform, availableModels)
+		writeCustomModelsList(c, platform, withoutH3LineModels(availableModels, hideH3Lines))
 		return
 	}
 
 	if len(availableModels) > 0 {
-		writeModelsList(c, platform, availableModels)
+		writeModelsList(c, platform, withoutH3LineModels(availableModels, hideH3Lines))
 		return
 	}
 
@@ -1081,6 +1084,42 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		"object": "list",
 		"data":   claude.DefaultModels,
 	})
+}
+
+// h3LineNamesVisible 说明这把密钥能不能在模型列表里看到 H3 的线路名：只有管理员账号的密钥可以。
+func h3LineNamesVisible(apiKey *service.APIKey) bool {
+	return apiKey != nil && apiKey.User != nil && apiKey.User.IsAdmin()
+}
+
+// withoutH3LineModels 去掉模型列表里的 H3 线路名；线路名在的地方，保证 MiniMax-H3 也在（只配了线路名的映射也不会让用户丢掉这个模型）。
+func withoutH3LineModels(models []string, hide bool) []string {
+	if !hide {
+		return models
+	}
+	hasLine, hasPublic := false, false
+	for _, model := range models {
+		switch {
+		case service.IsH3LineModel(model):
+			hasLine = true
+		case model == service.CompShareH3Model:
+			hasPublic = true
+		}
+	}
+	if !hasLine {
+		return models
+	}
+	out := make([]string, 0, len(models))
+	for _, model := range models {
+		if service.IsH3LineModel(model) {
+			if !hasPublic {
+				hasPublic = true
+				out = append(out, service.CompShareH3Model)
+			}
+			continue
+		}
+		out = append(out, model)
+	}
+	return out
 }
 
 func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64) []string {

@@ -66,6 +66,7 @@ func RegisterAdminRoutes(
 
 		// 系统设置
 		registerSettingsRoutes(admin, h)
+		registerH3LineRoutes(admin, h)
 
 		// 数据管理
 		registerDataManagementRoutes(admin, h, stepUpAuth)
@@ -536,6 +537,15 @@ func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		promoCodes.PUT("/:id", h.Admin.Promo.Update)
 		promoCodes.DELETE("/:id", h.Admin.Promo.Delete)
 		promoCodes.GET("/:id/usages", h.Admin.Promo.GetUsages)
+	}
+}
+
+// registerH3LineRoutes 注册 MiniMax-H3 线路配置：运营在 CRM 选线路，网关是唯一所有者。
+func registerH3LineRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	line := admin.Group("/h3-line")
+	{
+		line.GET("", h.Admin.H3Line.Get)
+		line.PUT("", h.Admin.H3Line.Put)
 	}
 }
 

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	stdsql "database/sql"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/ent"
@@ -102,4 +103,30 @@ func (r *settingRepository) GetAll(ctx context.Context) (map[string]string, erro
 func (r *settingRepository) Delete(ctx context.Context, key string) error {
 	_, err := r.client.Setting.Delete().Where(setting.KeyEQ(key)).Exec(ctx)
 	return err
+}
+
+// CompareAndSwapValue 仅当这一行当前的整条值等于 expected 时才写入 next，返回是否写入。
+// expected 为 nil 表示这一行必须还不存在（并发创建时只有一个成功）。
+// 值里带版本号的设置（如 h3_line_policy）靠它做乐观锁：两个人同时改，只有一个成功。
+func (r *settingRepository) CompareAndSwapValue(ctx context.Context, key string, expected *string, next string) (bool, error) {
+	client := clientFromContext(ctx, r.client)
+	var (
+		result stdsql.Result
+		err    error
+	)
+	if expected == nil {
+		result, err = client.ExecContext(ctx,
+			`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (key) DO NOTHING`, key, next)
+	} else {
+		result, err = client.ExecContext(ctx,
+			`UPDATE settings SET value = $1, updated_at = NOW() WHERE key = $2 AND value = $3`, next, key, *expected)
+	}
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
 }

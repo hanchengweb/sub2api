@@ -478,6 +478,12 @@ func (h *PlaygroundHandler) Models(c *gin.Context) {
 	h.proxyToGateway(c, "/v1/models")
 }
 
+// VideoCapabilities 返回视频模型当前能接的规格（GET /v1/capabilities/video）。
+// 网页端的清晰度、时长选项取自这里，不再内置静态规格表。
+func (h *PlaygroundHandler) VideoCapabilities(c *gin.Context) {
+	h.proxyToGateway(c, "/v1/capabilities/video")
+}
+
 // UploadReferenceImage 上传参考图（图生视频用），转发到网关的 /v1/uploads/images。
 //
 // 为什么必须走代理而不是让网页端直连网关：网页端只有登录态 JWT，拿不到明文

@@ -5,10 +5,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // 旧名的规范化请求、载荷哈希、请求号链是线上现有回执重放的依据，必须逐字节不变。
@@ -32,7 +34,8 @@ func TestH3LegacyNameCanonicalRequestHashAndRequestIDAreByteIdentical(t *testing
 			require.NoError(t, err)
 			require.Equal(t, tc.canonical, string(canonical))
 			require.Equal(t, tc.hash, HashUsageRequestPayload(canonical))
-			require.Equal(t, tc.hash, h3PayloadHash(canonical, ""), "the legacy name hashes exactly as before")
+			require.Equal(t, tc.hash, h3PayloadHash(canonical), "the payload hash is still the legacy one: line independent and byte identical")
+			require.Equal(t, tc.hash, h3PayloadHashes(canonical)[0], "new receipts are written with the legacy form")
 			require.Equal(t, "", H3LineOfBody([]byte(tc.body)))
 		})
 	}
@@ -59,60 +62,122 @@ func TestH3LineNamesAreExactAndMapToTheirVendor(t *testing.T) {
 	require.False(t, IsCompShareH3Model("MiniMax-H3-Other"))
 }
 
-// 线路名只在入口出现：规范化后发给上游的请求与旧名逐字节相同；哈希里带线路名，所以换线路重放是冲突。
-func TestH3LineNormalizesToTheCanonicalRequestButHashesDifferently(t *testing.T) {
+// 线路名只在入口出现：规范化后发给上游的请求与旧名逐字节相同；新回执的哈希与线路无关，
+// 重放核对同时接受改动前带线路名的两种旧格式。
+func TestH3LineNormalizesToTheCanonicalRequestAndHashesIndependentlyOfTheLine(t *testing.T) {
 	legacy := `{"model":"MiniMax-H3","prompt":"waves","resolution":"768p","duration":4,"ratio":"16:9"}`
 	lineBody := func(line string) string {
 		return `{"model":"` + line + `","prompt":"waves","resolution":"768p","duration":4,"ratio":"16:9"}`
 	}
 	base, err := NormalizeCompShareH3Request([]byte(legacy))
 	require.NoError(t, err)
-	hashes := map[string]string{"": h3PayloadHash(base, "")}
+	want := h3PayloadHash(base)
 	for _, line := range H3LineModels() {
 		got, err := NormalizeCompShareH3Request([]byte(lineBody(line)))
 		require.NoError(t, err)
 		require.Equal(t, string(base), string(got), line)
 		require.Equal(t, line, H3LineOfBody([]byte(lineBody(line))))
-		hashes[line] = h3PayloadHash(got, line)
+		require.Equal(t, want, h3PayloadHash(got), "the line is the operator's configuration, never part of the payload hash")
 	}
-	require.Len(t, map[string]struct{}{hashes[""]: {}, hashes[H3LineCompShareModel]: {}, hashes[H3LineMetasoModel]: {}}, 3, "legacy, CompShare line and Metaso line never share a payload hash")
+
+	accepted := h3PayloadHashes(base)
+	require.Len(t, accepted, 3)
+	require.Equal(t, want, accepted[0], "new receipts use the legacy name's hash")
+	require.Len(t, map[string]struct{}{accepted[0]: {}, accepted[1]: {}, accepted[2]: {}}, 3, "plain, CompShare-line and Metaso-line forms are three distinct hashes")
+	// 旧代码对线路请求的算法：线路名并进规范化请求的 h3_line 字段再取哈希。逐个确认都在接受集合里。
+	for _, line := range H3LineModels() {
+		withLine, err := sjson.SetBytes(base, "h3_line", line)
+		require.NoError(t, err)
+		require.True(t, h3HashAccepted(HashUsageRequestPayload(withLine), accepted), line)
+	}
+	require.False(t, h3HashAccepted(HashUsageRequestPayload([]byte(`{"other":1}`)), accepted))
+
 	_, err = NormalizeCompShareH3Request([]byte(lineBody("MiniMax-H3-Other")))
 	require.Error(t, err)
 }
 
-func TestH3LineValidationRejectsOnlyWhatThatLineCannotDo(t *testing.T) {
-	// 旧名与非 H3 模型：流程不变，这里什么都不拦（包括秘塔接不了的 4K）。
-	for _, body := range []string{
-		`{"model":"MiniMax-H3","prompt":"x","resolution":"4k","duration":30}`,
-		`{"model":"grok-video-1.5","prompt":"x"}`,
-	} {
-		line, err := ValidateH3LineRequest([]byte(body))
-		require.NoError(t, err)
-		require.Empty(t, line)
-	}
+func TestH3RequestValidationRejectsOnlyWhatTheEffectiveLineCannotDo(t *testing.T) {
 	for _, tc := range []struct {
-		name, body, wantLine, wantText string
+		name, body, line, wantText string
 	}{
-		{"CompShare 4K 30s ok", `{"model":"MiniMax-H3-CompShare","prompt":"x","resolution":"4k","duration":30}`, H3LineCompShareModel, ""},
-		{"Metaso 2K 15s ok", `{"model":"MiniMax-H3-Metaso","prompt":"x","resolution":"2k","duration":15}`, H3LineMetasoModel, ""},
-		{"Metaso 4K", `{"model":"MiniMax-H3-Metaso","prompt":"x","resolution":"4k","duration":4}`, H3LineMetasoModel, "不支持这个清晰度"},
-		{"Metaso 16s", `{"model":"MiniMax-H3-Metaso","prompt":"x","duration":16}`, H3LineMetasoModel, "4 到 15 秒"},
-		{"CompShare 31s", `{"model":"MiniMax-H3-CompShare","prompt":"x","duration":31}`, H3LineCompShareModel, "优云线路不接受"},
-		{"CompShare unknown extra field", `{"model":"MiniMax-H3-CompShare","prompt":"x","skill_id":"s"}`, H3LineCompShareModel, "优云线路不接受"},
+		{"CompShare 4K 30s ok", `{"model":"MiniMax-H3","prompt":"x","resolution":"4k","duration":30}`, H3LineCompShareModel, ""},
+		{"Metaso 2K 15s ok", `{"model":"MiniMax-H3","prompt":"x","resolution":"2k","duration":15}`, H3LineMetasoModel, ""},
+		{"auto accepts what either line accepts", `{"model":"MiniMax-H3","prompt":"x","resolution":"4k","duration":30}`, "", ""},
+		{"Metaso 4K", `{"model":"MiniMax-H3","prompt":"x","resolution":"4k","duration":4}`, H3LineMetasoModel, "当前视频清晰度最高支持 2K，请改选 480P、768P、1080P 或 2K 后重试。未扣积分。"},
+		{"Metaso 16s", `{"model":"MiniMax-H3","prompt":"x","duration":16}`, H3LineMetasoModel, "当前视频时长为 4 到 15 秒，请调整时长后重试。未扣积分。"},
+		{"CompShare 31s", `{"model":"MiniMax-H3","prompt":"x","duration":31}`, H3LineCompShareModel, "当前视频时长为 4 到 30 秒，请调整时长后重试。未扣积分。"},
+		{"auto 31s names the union", `{"model":"MiniMax-H3","prompt":"x","duration":31}`, "", "当前视频时长为 4 到 30 秒，请调整时长后重试。未扣积分。"},
+		{"auto 8K names the union", `{"model":"MiniMax-H3","prompt":"x","resolution":"8k"}`, "", "当前视频清晰度最高支持 4K，请改选 480P、768P、1080P、2K 或 4K 后重试。未扣积分。"},
+		{"Metaso audio", `{"model":"MiniMax-H3","content":[{"type":"text","text":"x"},{"type":"audio_url","audio_url":{"url":"https://a.example.invalid/a.mp3"},"role":"reference_audio"}]}`, H3LineMetasoModel, "当前视频暂不支持参考音频，请去掉音频后重试。未扣积分。"},
+		{"Metaso text-only adaptive", `{"model":"MiniMax-H3","prompt":"x","ratio":"adaptive"}`, H3LineMetasoModel, "只有文字、没有参考图时，请指定画幅，或提供参考图。未扣积分。"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			line, err := ValidateH3LineRequest([]byte(tc.body))
-			require.Equal(t, tc.wantLine, line)
+			err := ValidateH3Request([]byte(tc.body), tc.line)
 			if tc.wantText == "" {
 				require.NoError(t, err)
 				return
 			}
-			var lineErr *H3LineRequestError
-			require.ErrorAs(t, err, &lineErr)
-			require.Contains(t, err.Error(), tc.wantText)
-			require.Contains(t, err.Error(), "未扣积分")
+			var specErr *H3SpecError
+			require.ErrorAs(t, err, &specErr)
+			require.Equal(t, tc.wantText, specErr.Message)
+			for _, word := range []string{"优云", "秘塔", "CompShare", "Metaso", "线路"} {
+				require.NotContains(t, specErr.Message, word)
+			}
 		})
 	}
+
+	// 请求本身不合法（不是规格问题）：原样返回规范化的错误，不当成规格超出。
+	for _, body := range []string{
+		`{"model":"MiniMax-H3","prompt":"x","skill_id":"s"}`,
+		`{"model":"MiniMax-H3","prompt":"x","duration":"abc"}`,
+		`{"model":"MiniMax-H3"}`,
+	} {
+		err := ValidateH3Request([]byte(body), H3LineMetasoModel)
+		require.Error(t, err, body)
+		var specErr *H3SpecError
+		require.False(t, errors.As(err, &specErr), body)
+	}
+}
+
+// 规格数值只在一处写：两条线路的规格与旧的校验常量一致，auto 是并集。
+func TestH3LineSpecsDeriveFromTheValidationConstants(t *testing.T) {
+	compShare, metaso, union := H3SpecForLine(H3LineCompShareModel), H3SpecForLine(H3LineMetasoModel), H3SpecForLine("")
+	require.Equal(t, []string{"480P", "768P", "1080P", "2K", "4K"}, compShare.Resolutions)
+	require.Equal(t, H3DurationRange{Min: 4, Max: 30}, compShare.Duration)
+	require.Nil(t, compShare.MaxReferenceImages)
+	require.True(t, compShare.ReferenceAudio)
+	require.True(t, compShare.AdaptiveRatioWithoutImage)
+
+	require.Equal(t, []string{"480P", "768P", "1080P", "2K"}, metaso.Resolutions)
+	require.Equal(t, H3DurationRange{Min: 4, Max: 15}, metaso.Duration)
+	require.NotNil(t, metaso.MaxReferenceImages)
+	require.Equal(t, 5, *metaso.MaxReferenceImages)
+	require.False(t, metaso.ReferenceAudio)
+	require.False(t, metaso.AdaptiveRatioWithoutImage)
+
+	require.Equal(t, compShare.Resolutions, union.Resolutions)
+	require.Equal(t, H3DurationRange{Min: 4, Max: 30}, union.Duration)
+	require.Nil(t, union.MaxReferenceImages, "a line without the limit lifts it for the union")
+	require.True(t, union.ReferenceAudio)
+	require.True(t, union.AdaptiveRatioWithoutImage)
+	require.Equal(t, union, H3SpecForLine("MiniMax-H3"), "an unknown name is the union too")
+
+	// 规格与实际校验一致：规格里写的边界，请求在边界上通过、越界一步被拒。
+	check := func(line, body string, ok bool) {
+		t.Helper()
+		err := ValidateH3Request([]byte(body), line)
+		if ok {
+			require.NoError(t, err, body)
+		} else {
+			require.Error(t, err, body)
+		}
+	}
+	check(H3LineMetasoModel, `{"model":"MiniMax-H3","prompt":"x","duration":15}`, true)
+	check(H3LineMetasoModel, `{"model":"MiniMax-H3","prompt":"x","duration":16}`, false)
+	check(H3LineCompShareModel, `{"model":"MiniMax-H3","prompt":"x","duration":30}`, true)
+	check(H3LineCompShareModel, `{"model":"MiniMax-H3","prompt":"x","duration":31}`, false)
+	check(H3LineMetasoModel, `{"model":"MiniMax-H3","prompt":"x","duration":4}`, true)
+	check(H3LineMetasoModel, `{"model":"MiniMax-H3","prompt":"x","duration":3}`, false)
 }
 
 // 一条线路的规格违规，原因字符串与旧名「秘塔接不了」的错误文案共用一份，旧名的错误文案不变。
@@ -291,7 +356,8 @@ func TestPrepareH3LineRefusesAnAccountOfTheOtherVendorBeforeReserving(t *testing
 	require.NoError(t, err)
 	require.Equal(t, H3LineMetasoModel, snap.Line)
 	require.Equal(t, h3VendorMetaso, snap.Vendor)
-	require.Equal(t, H3LineMetasoModel, snap.PublicModel())
+	require.Equal(t, CompShareH3Model, snap.PublicModel(), "users only ever see MiniMax-H3")
+	require.Equal(t, H3LineMetasoModel, snap.ActualLineModel(), "the line that served it is for admins")
 	require.Equal(t, "MiniMax-H3", gjson.GetBytes(snap.Request, "model").String())
 	require.InDelta(t, 11.79*4, snap.Credits, 1e-9)
 }

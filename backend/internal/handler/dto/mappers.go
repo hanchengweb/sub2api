@@ -629,6 +629,8 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 	if requestedModel == "" {
 		requestedModel = l.Model
 	}
+	// 上线前的 H3 用量记录里模型名是线路名；用户只看到 MiniMax-H3，线路只在管理员 DTO 的映射链里。
+	requestedModel = service.PublicH3ModelName(requestedModel)
 	return UsageLog{
 		ID:                        l.ID,
 		UserID:                    l.UserID,

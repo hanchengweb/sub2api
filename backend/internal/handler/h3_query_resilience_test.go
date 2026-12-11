@@ -369,7 +369,7 @@ func TestH3DownloadTransientStatusCheckIsRetryableNotPermanent(t *testing.T) {
 }
 
 // 线路名的任务（回执里有 line）查询挂起：同样回「处理中」，编号、模型名和计费都不变；
-// 恢复后照常出片，只结算一次，用量记录里仍是线路名。
+// 恢复后照常出片，只结算一次，用量记录的模型恒为 MiniMax-H3，实际线路只在映射链里。
 func TestH3LineTaskQueryHangKeepsIDModelAndBilling(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, line string
@@ -378,7 +378,7 @@ func TestH3LineTaskQueryHangKeepsIDModelAndBilling(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			usage := captureH3Usage(t)
-			f := newH3LineFixture(t, 2, 1)
+			f, _ := newH3PolicyFixture(t, 2, 1, "compshare")
 			defer f.cleanup()
 			require.Equal(t, http.StatusOK, f.post("line-hang", tc.body).Code)
 			receipts := f.receipts.receipts()
@@ -403,7 +403,9 @@ func TestH3LineTaskQueryHangKeepsIDModelAndBilling(t *testing.T) {
 			require.Equal(t, tc.line, f.receipts.receipts()[0].Line)
 			logs := usage()
 			require.Len(t, logs, 1, "a transient query writes no usage")
-			require.Equal(t, tc.line, logs[0].Model)
+			require.Equal(t, "MiniMax-H3", logs[0].Model, "users only ever see MiniMax-H3")
+			require.NotNil(t, logs[0].ModelMappingChain)
+			require.Equal(t, "MiniMax-H3→"+tc.line, *logs[0].ModelMappingChain)
 
 			f.upstream.doStatus = nil
 			f.upstream.status = func(string, string) (int, string) { return 200, h3SucceededCompShare }
@@ -416,7 +418,7 @@ func TestH3LineTaskQueryHangKeepsIDModelAndBilling(t *testing.T) {
 			require.Equal(t, refund, f.receipts.refunds[requestID], "settled once")
 			logs = usage()
 			require.Len(t, logs, 1)
-			require.Equal(t, tc.line, logs[0].Model, "the model name is still the line")
+			require.Equal(t, "MiniMax-H3", logs[0].Model, "users only ever see MiniMax-H3")
 		})
 	}
 }

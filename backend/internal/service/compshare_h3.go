@@ -78,7 +78,7 @@ func NormalizeCompShareH3Request(body []byte) ([]byte, error) {
 	}
 	// 线路名只在入口出现；规范化后的请求（回执、发给上游的请求体）一律写规范名 MiniMax-H3。
 	if requested := gjson.GetBytes(body, "model").String(); requested != CompShareH3Model && !IsH3LineModel(requested) {
-		return nil, errors.New("unsupported CompShare video model")
+		return nil, errors.New("unsupported video model")
 	}
 	if raw, ok := in["use_context_ir"]; ok && string(raw) != "false" {
 		return nil, errors.New("H3 prompt optimization is not priced")
@@ -89,23 +89,26 @@ func NormalizeCompShareH3Request(body []byte) ([]byte, error) {
 	if raw, ok := in["n"]; ok && string(raw) != "1" {
 		return nil, errors.New("H3 supports one video per request")
 	}
+	// 清晰度、时长越界返回带原因的类型化错误：文案保持原样，网关入口据此按当前线路的规格生成给用户的说明。
 	duration := 5
 	if raw, ok := in["duration"]; ok {
-		if string(raw) == "null" || json.Unmarshal(raw, &duration) != nil || duration < 4 || duration > 30 {
-			return nil, errors.New("H3 duration must be an integer from 4 to 30")
+		const durationMessage = "H3 duration must be an integer from 4 to 30"
+		if string(raw) == "null" || json.Unmarshal(raw, &duration) != nil {
+			return nil, errors.New(durationMessage)
+		}
+		if duration < h3MinDurationSeconds || duration > h3CompShareMaxDurationSeconds {
+			return nil, &h3ParamError{reason: h3ViolationDuration, message: durationMessage}
 		}
 	}
-	res := "768P"
+	res := H3DefaultResolution
 	if raw, ok := in["resolution"]; ok {
 		if json.Unmarshal(raw, &res) != nil {
 			return nil, errors.New("invalid H3 resolution")
 		}
 		res = strings.ToUpper(strings.TrimSpace(res))
 	}
-	switch res {
-	case "480P", "768P", "1080P", "2K", "4K":
-	default:
-		return nil, errors.New("H3 resolution must be 480P, 768P, 1080P, 2K or 4K")
+	if !h3ResolutionListed(h3CompShareResolutions, res) {
+		return nil, &h3ParamError{reason: h3ViolationResolution, message: "H3 resolution must be 480P, 768P, 1080P, 2K or 4K"}
 	}
 	ratio := "16:9"
 	if raw, ok := in["aspect_ratio"]; ok {
@@ -236,7 +239,7 @@ type CompShareH3Snapshot struct {
 	Billing             *UsageBillingCommand `json:"billing,omitempty"`
 	// Vendor 记录这笔预留提交给了哪家上游；历史行为空，等同 compshare。
 	Vendor string `json:"vendor,omitempty"`
-	// Line 是用户选的线路名（MiniMax-H3-CompShare / MiniMax-H3-Metaso）；旧名与历史回执为空。
+	// Line 是这一单实际走的线路名（MiniMax-H3-CompShare / MiniMax-H3-Metaso），由运营策略或管理员测试头决定；自动（旧名路径）与历史回执为空。
 	// 它决定重放核对的载荷哈希、用量记录里的模型名、额度预留里的模型名与失败时的文案。
 	Line           string `json:"line,omitempty"`
 	Dispatched     bool   `json:"-"`
@@ -271,7 +274,8 @@ type CompShareH3Repository interface {
 
 // h3WalkAttempts 沿同一幂等键的预留链往后找：被整笔释放并转给别家的（submission_failover）跳过，
 // 第一条仍有效的就是这个键当前的回执；没有有效回执时返回下一次预留应使用的序号。
-func h3WalkAttempts(ctx context.Context, repo CompShareH3Repository, userID, keyID int64, id, payloadHash string) (live *CompShareH3Snapshot, next int, err error) {
+// acceptedHashes 是重放核对接受的载荷哈希集合（新格式，加上线路名并进哈希的旧格式）；为空表示不核对。
+func h3WalkAttempts(ctx context.Context, repo CompShareH3Repository, userID, keyID int64, id string, acceptedHashes []string) (live *CompShareH3Snapshot, next int, err error) {
 	for attempt := 0; attempt < h3MaxSubmissionAttempts; attempt++ {
 		snap, err := repo.GetCompShareH3(ctx, h3AttemptRequestID(userID, keyID, id, attempt), userID, keyID)
 		if err != nil {
@@ -280,7 +284,7 @@ func h3WalkAttempts(ctx context.Context, repo CompShareH3Repository, userID, key
 		if snap == nil {
 			return nil, attempt, nil
 		}
-		if payloadHash != "" && snap.PayloadHash != payloadHash {
+		if len(acceptedHashes) > 0 && !h3HashAccepted(snap.PayloadHash, acceptedHashes) {
 			return nil, 0, ErrUsageBillingRequestConflict
 		}
 		if snap.Settled && snap.TerminalStatus == h3SubmissionFailoverStatus {
@@ -302,7 +306,7 @@ func (s *OpenAIGatewayService) FindCompShareH3Receipt(ctx context.Context, key *
 	if err != nil {
 		return nil, nil
 	}
-	live, _, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, h3PayloadHash(canonical, H3LineOfBody(body)))
+	live, _, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, h3PayloadHashes(canonical))
 	return live, err
 }
 
@@ -312,7 +316,7 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 		return nil, errors.New("H3 durable billing unavailable")
 	}
 	if key == nil || key.User == nil || key.Group == nil || key.GroupID == nil || a == nil || !a.IsH3VideoAccount() || a.GetMappedModel(CompShareH3Model) != CompShareH3Model || strings.TrimSpace(a.GetCredential("api_key")) == "" {
-		return nil, errors.New("H3 requires a configured CompShare API-key route")
+		return nil, errors.New("H3 requires a configured upstream API-key route")
 	}
 	if _, err := buildCompShareH3URL(a, s.cfg, GrokMediaEndpointVideosGenerations, ""); err != nil {
 		return nil, err
@@ -327,9 +331,11 @@ func (s *OpenAIGatewayService) PrepareCompShareH3(ctx context.Context, key *APIK
 	if id == "" {
 		id = generateRequestID()
 	}
+	// 请求体里的模型名已在网关入口改写成运营当前的线路（auto 时是 MiniMax-H3）；回执记下实际线路。
+	// 新回执的哈希与线路无关；查已有回执时同时接受改动前带线路名的哈希。
 	line := H3LineOfBody(body)
-	hash := h3PayloadHash(canonical, line)
-	snap, attempt, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, hash)
+	hash := h3PayloadHash(canonical)
+	snap, attempt, err := h3WalkAttempts(ctx, repo, key.UserID, key.ID, id, h3PayloadHashes(canonical))
 	if err != nil {
 		return nil, err
 	}

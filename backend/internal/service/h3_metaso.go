@@ -74,12 +74,30 @@ func H3UpstreamPath(a *Account) string {
 // 超出这些条件的请求在秘塔上价格不同，必须留给 CompShare。
 func metasoH3Eligible(canonical []byte) error {
 	if reason := metasoH3Violation(canonical); reason != "" {
-		return fmt.Errorf("%w: %s", ErrH3VendorIneligible, reason)
+		return &h3VendorIneligibleError{reason: reason}
 	}
 	return nil
 }
 
-// 秘塔不接的几类请求；字符串同时用作 ErrH3VendorIneligible 的说明，改动会改变旧名的错误文案，别改。
+// h3VendorIneligibleError 是 ErrH3VendorIneligible 带上具体原因的形式；文本与此前的 fmt.Errorf("%w: %s") 相同。
+type h3VendorIneligibleError struct{ reason string }
+
+func (e *h3VendorIneligibleError) Error() string {
+	return ErrH3VendorIneligible.Error() + ": " + e.reason
+}
+func (e *h3VendorIneligibleError) Unwrap() error { return ErrH3VendorIneligible }
+
+// H3VendorIneligibleSpecError 把「这家上游接不了」转成给用户看的规格说明（中性文案，不含上游名）。
+// 没有别的上游可换时回给用户；不是这类错误时 ok=false。
+func H3VendorIneligibleSpecError(err error) (*H3SpecError, bool) {
+	var ineligible *h3VendorIneligibleError
+	if !errors.As(err, &ineligible) {
+		return nil, false
+	}
+	return &H3SpecError{Reason: ineligible.reason, Message: h3SpecMessage(ineligible.reason, metasoH3Spec())}, true
+}
+
+// 违反规格的几类原因。字符串同时用作 ErrH3VendorIneligible 的说明（只进日志与内部错误，不回给用户），别改。
 const (
 	h3ViolationResolution = "resolution"
 	h3ViolationDuration   = "duration over 15s"
@@ -88,39 +106,8 @@ const (
 	h3ViolationAdaptive   = "adaptive ratio needs an image"
 )
 
-// metasoH3Violation 返回第一条违反秘塔价目范围的原因，没有返回空串。
-func metasoH3Violation(canonical []byte) string {
-	switch gjson.GetBytes(canonical, "resolution").String() {
-	case "480P", "768P", "1080P", "2K":
-	default:
-		return h3ViolationResolution
-	}
-	if gjson.GetBytes(canonical, "duration").Int() > 15 {
-		return h3ViolationDuration
-	}
-	images, first, last := 0, 0, 0
-	for _, item := range gjson.GetBytes(canonical, "content").Array() {
-		switch item.Get("type").String() {
-		case "audio_url":
-			return h3ViolationAudio
-		case "image_url":
-			images++
-			switch item.Get("role").String() {
-			case "", "first_frame":
-				first++
-			case "last_frame":
-				last++
-			}
-		}
-	}
-	if images > 5 || first > 1 || last > 1 {
-		return h3ViolationImages
-	}
-	if images == 0 && gjson.GetBytes(canonical, "ratio").String() == "adaptive" {
-		return h3ViolationAdaptive
-	}
-	return ""
-}
+// metasoH3Violation 返回第一条违反秘塔价目范围的原因，没有返回空串。规格数值在 h3_line_spec.go 里只写一份。
+func metasoH3Violation(canonical []byte) string { return h3SpecViolation(canonical, metasoH3Spec()) }
 
 // buildMetasoH3Body 把规范化后的请求翻译成秘塔的请求体。
 // 付费开关一律显式关闭：fast_mode、Context IR 不传会跟随控制台设置，可能多扣钱。
@@ -251,9 +238,10 @@ func h3ClassifySubmission(a *Account, status int) h3SubmissionOutcome {
 }
 
 // 拒绝信息不得暴露上游身份细节：401/402/403 是我们自己的凭据或余额问题，对用户统一报上游暂不可用。
+// 优云一侧沿用原来的 HTTP 状态，只把错误码与文案换成中性的（原先写着上游名字）。
 func h3SubmissionRejection(a *Account, status int) (httpStatus int, code, message string) {
 	if !a.IsMetasoH3Account() {
-		return status, "compshare_submission_rejected", "CompShare rejected the request; the reserved credits were released"
+		return status, "h3_request_rejected", h3MsgParams
 	}
 	switch status {
 	case 400:

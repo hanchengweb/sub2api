@@ -565,9 +565,24 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 
 func userModelStatsFromUsageStats(stats []usagestats.ModelStat) []userModelStat {
 	out := make([]userModelStat, 0, len(stats))
+	index := make(map[string]int, len(stats))
 	for _, stat := range stats {
+		// 上线前的 H3 用量按线路名记过账：用户侧并成 MiniMax-H3 一行。
+		model := service.PublicH3ModelName(stat.Model)
+		if i, ok := index[model]; ok {
+			out[i].Requests += stat.Requests
+			out[i].InputTokens += stat.InputTokens
+			out[i].OutputTokens += stat.OutputTokens
+			out[i].CacheCreationTokens += stat.CacheCreationTokens
+			out[i].CacheReadTokens += stat.CacheReadTokens
+			out[i].TotalTokens += stat.TotalTokens
+			out[i].Cost += stat.Cost
+			out[i].ActualCost += stat.ActualCost
+			continue
+		}
+		index[model] = len(out)
 		out = append(out, userModelStat{
-			Model:               stat.Model,
+			Model:               model,
 			Requests:            stat.Requests,
 			InputTokens:         stat.InputTokens,
 			OutputTokens:        stat.OutputTokens,

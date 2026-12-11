@@ -1,6 +1,6 @@
 import { buildApiUrl } from './url'
 import { newId } from '@/utils/playgroundStore'
-import { isH3Model } from '@/utils/h3Lines'
+import { H3_MODEL, isH3Model, type VideoCapabilities } from '@/utils/h3Lines'
 
 /**
  * 在线使用页的网关代理客户端。
@@ -74,6 +74,23 @@ export async function listModels(options?: { signal?: AbortSignal }): Promise<st
   if (!response.ok) throw await toError(response)
   const payload = (await response.json()) as { data?: PlaygroundModel[] }
   return (payload.data ?? []).map((m) => m.id).filter(Boolean)
+}
+
+/**
+ * 视频模型 MiniMax-H3 当前能接的参数范围（清晰度、时长等），随运营配置变化，所以每次进入都取。
+ * 取不到返回 null，页面退回两条线路的并集，超出当前范围的请求由网关提交前拒绝并说明（不扣积分）。
+ */
+export async function getVideoCapabilities(options?: { signal?: AbortSignal }): Promise<VideoCapabilities | null> {
+  try {
+    const response = await fetch(buildApiUrl(`/playground/capabilities/video?model=${encodeURIComponent(H3_MODEL)}`), {
+      headers: authHeaders(),
+      signal: options?.signal
+    })
+    if (!response.ok) return null
+    return (await response.json()) as VideoCapabilities
+  } catch {
+    return null
+  }
 }
 
 /**

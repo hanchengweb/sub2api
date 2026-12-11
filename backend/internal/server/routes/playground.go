@@ -16,6 +16,8 @@ func RegisterPlaygroundRoutes(v1 *gin.RouterGroup, h *handler.PlaygroundHandler,
 	pg.Use(gin.HandlerFunc(jwtAuth))
 	{
 		pg.GET("/models", h.Models)
+		// 视频能力（H3 当前能接的清晰度、时长等）：认 API key 的网关接口，同样要经代理注入密钥
+		pg.GET("/capabilities/video", h.VideoCapabilities)
 		// 媒体中转：上游图床在部分网络下不可达，由服务器代取（域名白名单防 SSRF）
 		pg.GET("/media", h.Media)
 		// 生成结果转存：上游结果 24 小时过期，落到本地盘才不会隔天全丢

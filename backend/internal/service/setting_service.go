@@ -75,6 +75,11 @@ type SettingService struct {
 	// 组织（B 端）请求的模型改道表，见 organization_model_override.go。
 	organizationModelOverridesCache atomic.Value // *cachedOrganizationModelOverrides
 	organizationModelOverridesSF    singleflight.Group
+
+	// MiniMax-H3 当前线路（运营在 CRM 配置），见 h3_line_policy.go。
+	h3LinePolicyCache      atomic.Value // *cachedH3LinePolicy
+	h3LinePolicySF         singleflight.Group
+	h3LinePolicyGeneration atomic.Uint64
 }
 
 // DefaultPlatformQuotaSetting 单 platform 三档限额（nil = 沿用上层；0 = 显式禁用；>0 = 上限）
