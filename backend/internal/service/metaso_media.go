@@ -45,6 +45,9 @@ type MetasoMediaTask struct {
 	RefundPending  bool
 	Settled        bool
 	Completed      *MetasoImageTaskResponse `json:",omitempty"`
+
+	// This provider result has passed validation and is waiting for a billing check.
+	PendingCompletion *MetasoImageTaskResponse `json:",omitempty"`
 }
 
 func (t *MetasoMediaTask) ReadyToDequeue() bool {
@@ -313,18 +316,22 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	if task.Failed != nil && now.Sub(task.CreatedAt) >= 24*time.Hour {
 		return s.recheckMetasoImage(ctx, store, task, now, false, "")
 	}
-	queryCtx, queryCancel := context.WithTimeout(ctx, 18*time.Second)
-	account, queryErr := s.accountRepo.GetByID(queryCtx, task.AccountID)
 	var status int
 	var raw []byte
-	if queryErr == nil {
-		path := metasoImageQueryPath
-		if task.Video {
-			path = metasoVideoQueryPath
+	var queryErr error
+	if task.PendingCompletion == nil {
+		queryCtx, queryCancel := context.WithTimeout(ctx, 18*time.Second)
+		var account *Account
+		account, queryErr = s.accountRepo.GetByID(queryCtx, task.AccountID)
+		if queryErr == nil {
+			path := metasoImageQueryPath
+			if task.Video {
+				path = metasoVideoQueryPath
+			}
+			status, raw, queryErr = s.metasoMediaRequest(queryCtx, account, http.MethodGet, path+task.TaskID, "", nil)
 		}
-		status, raw, queryErr = s.metasoMediaRequest(queryCtx, account, http.MethodGet, path+task.TaskID, "", nil)
+		queryCancel()
 	}
-	queryCancel()
 	// Once the upstream has replied, finish the ledger transition even if the
 	// polling client disconnected during the request.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -346,12 +353,16 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		return MetasoImageTaskResponse{}, err
 	}
 
-	out, terminal := normalizeMetasoImageQuery(task.TaskID, status, raw)
-	// An HTTP transport deadline can occur before or after a response arrives.
-	// Keep polling until the overall image deadline in that case.
-	if queryErr != nil {
+	var out MetasoImageTaskResponse
+	var terminal bool
+	switch {
+	case task.PendingCompletion != nil:
+		out, terminal = *task.PendingCompletion, true
+	case queryErr != nil:
+		// A transport error leaves the provider outcome unknown.
 		out = newMetasoImageTaskResponse(task.TaskID, "running")
-		terminal = false
+	default:
+		out, terminal = normalizeMetasoImageQuery(task.TaskID, status, raw)
 	}
 	if task.Settled {
 		return out, nil
@@ -361,10 +372,17 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	}
 	repo := s.metasoImageReceipts()
 	if out.Status == "completed" && (task.BillingPending || repo != nil) {
-		applied, _ := s.metasoImageBillingApplied(ctx, task)
+		applied, err := s.metasoImageBillingApplied(ctx, task)
+		if err != nil {
+			// Keep the verified result across retries without exposing it before billing.
+			task.PendingCompletion = &out
+			_, retryErr := store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
+			return MetasoImageTaskResponse{}, errors.Join(err, retryErr)
+		}
 		if applied {
 			task.BillingPending = false
 		} else {
+			task.PendingCompletion = nil
 			out = newMetasoImageTaskResponse(task.TaskID, "running")
 			terminal = false
 		}
@@ -394,7 +412,7 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 			_, _ = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 			return MetasoImageTaskResponse{}, err
 		}
-		task.Settled = true
+		task.Settled, task.PendingCompletion = true, nil
 		next = time.Time{}
 		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
 			return MetasoImageTaskResponse{}, err

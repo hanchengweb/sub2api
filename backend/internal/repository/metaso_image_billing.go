@@ -182,7 +182,7 @@ func (r *usageBillingRepository) CompleteMetasoImage(ctx context.Context, task *
 		WHERE task_key=$1 AND h3_snapshot->>'media_kind'='image'`, taskKey); err != nil {
 		return nil, err
 	}
-	stored.Completed, stored.Settled, stored.BillingPending = &out, true, false
+	stored.Completed, stored.PendingCompletion, stored.Settled, stored.BillingPending = &out, nil, true, false
 	if err := writeMetasoImageOutcome(ctx, tx, stored, h3ImageSyncPending); err != nil {
 		return nil, err
 	}

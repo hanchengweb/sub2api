@@ -126,6 +126,7 @@ type metasoImageDurableFixture struct {
 	task        *MetasoMediaTask
 	pending     bool
 	paid        bool
+	billingErr  error
 	completeErr error
 	commits     int
 }
@@ -156,14 +157,14 @@ func (m *metasoImageDurableFixture) CompleteMetasoImage(_ context.Context, task 
 		return nil, m.completeErr
 	}
 	copy := *task
-	copy.Completed, copy.Settled = &out, true
+	copy.Completed, copy.PendingCompletion, copy.Settled = &out, nil, true
 	m.task, m.pending = &copy, true
 	m.commits++
 	return m.task, nil
 }
 
 func (m *metasoImageDurableFixture) MetasoImageBillingApplied(context.Context, string, int64) (bool, error) {
-	return m.paid, nil
+	return m.billingErr == nil && m.paid, m.billingErr
 }
 
 func TestMetasoImageReceiptRecoveryAfterRedisTrackFailure(t *testing.T) {
@@ -272,6 +273,49 @@ func TestMetasoImageDeferredCompletionMovesQueue(t *testing.T) {
 			require.Zero(t, ledger.commits)
 		})
 	}
+}
+
+func TestMetasoImageBillingReadFailureKeepsSuccessfulOutputPastTimeout(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	key := OpenAIImageTaskSessionHash("123", 1, 2)
+	accepted := MetasoMediaTask{Key: key, TaskID: "123", RequestID: "fixture-billing-request", AccountID: 5,
+		UserID: 1, APIKeyID: 2, CreatedAt: now.Add(-metasoImageWait - time.Minute)}
+	store := &metasoImagePollStore{task: accepted, due: now}
+	transient := errors.New("fixture billing read unavailable")
+	ledger := &metasoImageDurableFixture{task: &accepted, paid: true, billingErr: transient}
+	const signedURL = "https://files.metaso.cn/image?expires=1&signature=x"
+	upstream := &httpUpstreamStub{resp: &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+		`{"task":{"id":"123","status":"succeeded","content":{"url":"` + signedURL + `"}}}`))}}
+	gateway := &OpenAIGatewayService{cache: store, accountRepo: metasoImagePollAccount{}, usageBillingRepo: ledger, httpUpstream: upstream}
+
+	out, err := gateway.pollMetasoMedia(ctx, key, false)
+	require.ErrorIs(t, err, transient)
+	require.Empty(t, out)
+	require.False(t, store.due.Before(now.Add(metasoMediaPollInterval)))
+	require.Nil(t, store.task.Failed)
+	require.False(t, store.task.RefundPending)
+	require.False(t, store.task.Settled)
+	require.NotNil(t, store.task.PendingCompletion)
+	require.Equal(t, "completed", store.task.PendingCompletion.Status)
+	require.Equal(t, []metasoImageResult{{URL: signedURL}}, store.task.PendingCompletion.Data)
+	require.Zero(t, ledger.refunds)
+	require.Zero(t, ledger.commits)
+
+	// Reconciliation must use the saved result even if a fresh supplier query would fail.
+	ledger.billingErr = nil
+	gateway.accountRepo = metasoImagePollAccount{err: errors.New("fixture provider unavailable")}
+	out, err = gateway.pollMetasoMedia(ctx, key, true)
+	require.NoError(t, err)
+	require.Equal(t, "completed", out.Status)
+	require.Equal(t, []metasoImageResult{{URL: signedURL}}, out.Data)
+	require.Nil(t, store.task.PendingCompletion)
+	require.True(t, store.due.IsZero())
+	again, err := gateway.pollMetasoMedia(ctx, key, false)
+	require.NoError(t, err)
+	require.Equal(t, out, again)
+	require.Equal(t, 1, ledger.commits)
+	require.Zero(t, ledger.refunds)
 }
 
 func TestMetasoImageSimpleModeForwardGuard(t *testing.T) {
