@@ -16,8 +16,10 @@ func TestMetasoImageAndVideoShareUIDLimit(t *testing.T) {
 	ctx := context.Background()
 	r := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() { _ = r.Close() })
-	store := NewGatewayCache(r).(service.MetasoMediaStore)
-	otherGateway := NewGatewayCache(r).(service.MetasoMediaStore)
+	store, ok := NewGatewayCache(r).(service.MetasoMediaStore)
+	require.True(t, ok)
+	otherGateway, ok := NewGatewayCache(r).(service.MetasoMediaStore)
+	require.True(t, ok)
 	now := time.Now()
 	for i := 0; i < 12; i++ {
 		lease := service.MetasoMediaLease{UID: "fixture-uid", ID: fmt.Sprintf("slot-%d", i)}
@@ -47,7 +49,8 @@ func TestMetasoImageOrphanCounterIncrementsOnce(t *testing.T) {
 	ctx := context.Background()
 	r := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() { _ = r.Close() })
-	store := NewGatewayCache(r).(service.MetasoMediaStore)
+	store, ok := NewGatewayCache(r).(service.MetasoMediaStore)
+	require.True(t, ok)
 	now := time.Now()
 	task := &service.MetasoMediaTask{Key: "orphan-1", CreatedAt: now, Failed: &service.MetasoImageFailure{Code: "image_wait_expired"}}
 	_, err := store.TrackMetasoMediaTask(ctx, task, now.Add(time.Minute), time.Hour)
