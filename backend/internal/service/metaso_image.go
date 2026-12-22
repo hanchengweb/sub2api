@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -29,6 +30,17 @@ const (
 
 func IsMetasoImageModel(model string) bool {
 	return strings.EqualFold(strings.TrimSpace(model), MetasoImageModel)
+}
+
+func (s *OpenAIGatewayService) MetasoImageSubmissionFailure() *MetasoImageFailure {
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		return &MetasoImageFailure{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       "image_billing_mode_unavailable",
+			Message:    "简易模式暂不支持 MiniMax H3 图片生成，请使用标准模式。",
+		}
+	}
+	return nil
 }
 
 func (a *Account) IsMetasoImageAccount() bool {
@@ -448,6 +460,9 @@ func (s *OpenAIGatewayService) SelectMetasoImageAccount(ctx context.Context, gro
 }
 
 func (s *OpenAIGatewayService) forwardMetasoImage(ctx context.Context, c *gin.Context, account *Account, key *APIKey, parsed *OpenAIImagesRequest, body []byte) (*OpenAIForwardResult, error) {
+	if failure := s.MetasoImageSubmissionFailure(); failure != nil {
+		return nil, failure
+	}
 	start := time.Now()
 	translated, tier := parsed.metasoBody, parsed.metasoTier
 	if translated == nil {

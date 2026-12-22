@@ -68,6 +68,22 @@ func postMetasoImage(f *h3Fixture) *httptest.ResponseRecorder {
 	return rec
 }
 
+func TestMetasoImageSimpleModeStopsBeforeDispatch(t *testing.T) {
+	f, quota := newMetasoImageHandlerFixture(t)
+	f.cfg.RunMode = config.RunModeSimple
+	rec := postMetasoImage(f)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Equal(t, "failed", gjson.Get(rec.Body.String(), "status").String())
+	require.Equal(t, "image_billing_mode_unavailable", gjson.Get(rec.Body.String(), "error.code").String())
+	require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "简易模式")
+	require.Empty(t, f.upstream.snapshot())
+	require.Empty(t, f.receipts.imageCharges)
+	require.Equal(t, []int64{0}, quota.settlements)
+	active, err := f.redis.ZCard(context.Background(), "h3_media:active").Result()
+	require.NoError(t, err)
+	require.Zero(t, active)
+}
+
 func TestMetasoImageSubmitRejectionsReleaseQuotaWithoutFailover(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string

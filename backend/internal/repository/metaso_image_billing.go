@@ -223,7 +223,11 @@ func (r *usageBillingRepository) RefundMetasoImageCharge(ctx context.Context, ta
 	if stored != nil && stored.Failed == nil && task.Failed != nil {
 		stored.Failed, stored.Settled = task.Failed, task.Settled
 		stored.RefundPending, stored.BillingPending = false, false
-		if err := writeMetasoImageOutcome(ctx, tx, stored, "succeeded"); err != nil {
+		syncStatus := "succeeded"
+		if stored.ReadyToDequeue() {
+			syncStatus = h3ImageSyncPending
+		}
+		if err := writeMetasoImageOutcome(ctx, tx, stored, syncStatus); err != nil {
 			return false, err
 		}
 	}

@@ -117,12 +117,16 @@ func TestMetasoImageTrackRepairsMissingQueueAndSubmission(t *testing.T) {
 	recovered, err := store.GetMetasoImageSubmission(ctx, task.SubmissionKey)
 	require.NoError(t, err)
 	require.Equal(t, task.TaskID, recovered.TaskID)
+	unsettled := *task
 	task.Settled = true
-	_, err = store.UpdateMetasoMediaTask(ctx, task, time.Time{}, time.Hour, "")
-	require.NoError(t, err)
 	_, err = store.TrackMetasoMediaTask(ctx, task, now, time.Hour)
+	require.NoError(t, err)
+	_, err = store.TrackMetasoMediaTask(ctx, &unsettled, now, time.Hour)
 	require.NoError(t, err)
 	due, err = store.DueMetasoMediaTasks(ctx, now, 32)
 	require.NoError(t, err)
 	require.Empty(t, due)
+	recovered, err = store.GetMetasoImageSubmission(ctx, task.SubmissionKey)
+	require.NoError(t, err)
+	require.True(t, recovered.ReadyToDequeue())
 }

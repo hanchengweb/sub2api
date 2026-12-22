@@ -129,11 +129,13 @@ func (r *usageBillingRepository) PendingMetasoImageReceipts(ctx context.Context,
 }
 
 func (r *usageBillingRepository) MarkMetasoImageReceiptSynced(ctx context.Context, task *service.MetasoMediaTask) error {
-	// A stale enqueue acknowledgement must not acknowledge later completion.
+	// An enqueue acknowledgement must not acknowledge later terminal cleanup.
 	_, err := r.db.ExecContext(ctx, `
 		UPDATE idempotency_records SET status='succeeded',locked_until=NULL,updated_at=NOW()
-		WHERE scope=$1 AND idempotency_key_hash=$2 AND status=$3 AND (response_body::jsonb->>'Completed' IS NOT NULL)=$4`,
-		h3ImageTaskScope, task.Key, h3ImageSyncPending, task.Completed != nil)
+		WHERE scope=$1 AND idempotency_key_hash=$2 AND status=$3
+			AND (response_body::jsonb->>'Completed' IS NOT NULL)=$4
+			AND COALESCE((response_body::jsonb->>'Settled')::boolean,FALSE)=$5`,
+		h3ImageTaskScope, task.Key, h3ImageSyncPending, task.Completed != nil, task.Settled)
 	return err
 }
 

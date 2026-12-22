@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -55,6 +56,15 @@ type metasoImagePollStore struct {
 }
 
 func (m *metasoImagePollStore) TrackMetasoMediaTask(_ context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration) (bool, error) {
+	if task.ReadyToDequeue() && m.trackErr == nil {
+		if m.releaseErr != nil || m.updateErr != nil {
+			return false, errors.Join(m.releaseErr, m.updateErr)
+		}
+		created := m.task.Key == ""
+		m.task, m.due = *task, time.Time{}
+		m.released++
+		return created, nil
+	}
 	if m.trackErr != nil || m.task.Key != "" {
 		return false, m.trackErr
 	}
@@ -113,9 +123,11 @@ func (m *metasoImagePollStore) ReleaseMetasoMediaLease(context.Context, MetasoMe
 
 type metasoImageDurableFixture struct {
 	metasoImagePollBilling
-	task    *MetasoMediaTask
-	pending bool
-	commits int
+	task        *MetasoMediaTask
+	pending     bool
+	paid        bool
+	completeErr error
+	commits     int
 }
 
 func (m *metasoImageDurableFixture) SaveMetasoImageReceipt(_ context.Context, task *MetasoMediaTask, _ time.Duration) (*MetasoMediaTask, error) {
@@ -140,11 +152,18 @@ func (m *metasoImageDurableFixture) MarkMetasoImageReceiptSynced(context.Context
 	return nil
 }
 func (m *metasoImageDurableFixture) CompleteMetasoImage(_ context.Context, task *MetasoMediaTask, out MetasoImageTaskResponse, _ time.Duration) (*MetasoMediaTask, error) {
+	if m.completeErr != nil {
+		return nil, m.completeErr
+	}
 	copy := *task
 	copy.Completed, copy.Settled = &out, true
 	m.task, m.pending = &copy, true
 	m.commits++
 	return m.task, nil
+}
+
+func (m *metasoImageDurableFixture) MetasoImageBillingApplied(context.Context, string, int64) (bool, error) {
+	return m.paid, nil
 }
 
 func TestMetasoImageReceiptRecoveryAfterRedisTrackFailure(t *testing.T) {
@@ -187,8 +206,8 @@ func TestMetasoImageCompletedLedgerWinsAfterRedisCleanupFailure(t *testing.T) {
 			ctx := context.Background()
 			key := OpenAIImageTaskSessionHash("123", 1, 2)
 			store := &metasoImagePollStore{task: MetasoMediaTask{Key: key, TaskID: "123", AccountID: 5, UserID: 1, APIKeyID: 2,
-				CreatedAt: time.Now().Add(-metasoImageWait - time.Minute)}}
-			ledger := &metasoImageDurableFixture{task: &store.task}
+				CreatedAt: time.Now().Add(-metasoImageWait - time.Minute), RequestID: "fixture-billing-request"}}
+			ledger := &metasoImageDurableFixture{task: &store.task, paid: true}
 			upstream := &httpUpstreamStub{resp: &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
 				`{"task":{"id":"123","status":"succeeded","content":{"url":"https://files.metaso.cn/image?expires=1&signature=x"}}}`))}}
 			gateway := &OpenAIGatewayService{cache: store, accountRepo: metasoImagePollAccount{}, usageBillingRepo: ledger, httpUpstream: upstream}
@@ -222,6 +241,49 @@ func TestMetasoImageCompletedLedgerWinsAfterRedisCleanupFailure(t *testing.T) {
 			require.False(t, ledger.pending)
 		})
 	}
+}
+
+func TestMetasoImageDeferredCompletionMovesQueue(t *testing.T) {
+	for _, paid := range []bool{false, true} {
+		name := "cached receipt lacks a committed debit"
+		if paid {
+			name = "completion transaction temporarily fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			key := OpenAIImageTaskSessionHash("123", 1, 2)
+			now := time.Now()
+			store := &metasoImagePollStore{task: MetasoMediaTask{Key: key, TaskID: "123", RequestID: "original", AccountID: 5,
+				UserID: 1, APIKeyID: 2, CreatedAt: now.Add(-time.Minute)}, due: now}
+			transient := errors.New("fixture transaction unavailable")
+			ledger := &metasoImageDurableFixture{task: &store.task, paid: paid, completeErr: transient}
+			upstream := &httpUpstreamStub{resp: &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+				`{"task":{"id":"123","status":"succeeded","content":{"url":"https://files.metaso.cn/image?expires=1&signature=x"}}}`))}}
+			gateway := &OpenAIGatewayService{cache: store, accountRepo: metasoImagePollAccount{}, usageBillingRepo: ledger, httpUpstream: upstream}
+			out, err := gateway.pollMetasoMedia(context.Background(), key, true)
+			if paid {
+				require.ErrorIs(t, err, transient)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "running", out.Status)
+				require.Empty(t, out.Data)
+			}
+			require.False(t, store.due.Before(now.Add(metasoMediaPollInterval)))
+			require.Zero(t, ledger.refunds)
+			require.Zero(t, ledger.commits)
+		})
+	}
+}
+
+func TestMetasoImageSimpleModeForwardGuard(t *testing.T) {
+	gateway := &OpenAIGatewayService{cfg: &config.Config{RunMode: config.RunModeSimple}}
+	out, err := gateway.forwardMetasoImage(context.Background(), nil, nil, nil, nil, nil)
+	require.Nil(t, out)
+	var failure *MetasoImageFailure
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "image_billing_mode_unavailable", failure.Code)
+	err = gateway.RecordUsage(context.Background(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{MetasoImageTask: true}})
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, "image_billing_mode_unavailable", failure.Code)
 }
 
 type metasoImagePollAccount struct {

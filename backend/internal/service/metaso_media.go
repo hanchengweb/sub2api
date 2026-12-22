@@ -47,6 +47,10 @@ type MetasoMediaTask struct {
 	Completed      *MetasoImageTaskResponse `json:",omitempty"`
 }
 
+func (t *MetasoMediaTask) ReadyToDequeue() bool {
+	return t.Settled && !t.RefundPending
+}
+
 var ErrMetasoImageAlreadyCompleted = errors.New("H3 image already completed")
 
 type MetasoImageReceiptRepository interface {
@@ -185,19 +189,17 @@ func (s *OpenAIGatewayService) reconcileMetasoMedia(ctx context.Context) {
 }
 
 func (s *OpenAIGatewayService) syncMetasoImageReceipt(ctx context.Context, task *MetasoMediaTask) error {
-	store := s.metasoMediaStore()
-	if _, err := store.TrackMetasoMediaTask(ctx, task, task.CreatedAt.Add(metasoMediaPollInterval), metasoMediaRetention); err != nil {
+	due := time.Time{}
+	if !task.ReadyToDequeue() {
+		due = task.CreatedAt.Add(metasoMediaPollInterval)
+	}
+	if _, err := s.metasoMediaStore().TrackMetasoMediaTask(ctx, task, due, metasoMediaRetention); err != nil {
 		return err
 	}
-	if task.Completed != nil {
-		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
-			return err
-		}
-		if _, err := store.UpdateMetasoMediaTask(ctx, task, time.Time{}, metasoMediaRetention, ""); err != nil {
-			return err
-		}
+	if repo := s.metasoImageReceipts(); repo != nil {
+		return repo.MarkMetasoImageReceiptSynced(ctx, task)
 	}
-	return s.metasoImageReceipts().MarkMetasoImageReceiptSynced(ctx, task)
+	return nil
 }
 
 // LookupMetasoImageTask uses the authenticated receipt before loading account
@@ -251,11 +253,14 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		if err != nil {
 			return MetasoImageTaskResponse{}, err
 		}
-		if durable != nil && durable.Completed != nil {
+		if durable != nil && (durable.Completed != nil || (durable.Failed != nil && durable.ReadyToDequeue())) {
 			if locked {
-				s.syncCompletedMetasoImage(ctx, durable)
+				s.syncSettledMetasoImage(ctx, durable)
 			}
-			return *durable.Completed, nil
+			if durable.Completed != nil {
+				return *durable.Completed, nil
+			}
+			return metasoImageFailed(durable.TaskID, durable.Failed), nil
 		}
 		if locked && durable == nil && task != nil && !task.Video {
 			if err := s.backfillMetasoImageReceipt(ctx, repo, task); err != nil {
@@ -280,6 +285,15 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 			_ = store.PruneMissingMetasoMediaTask(ctx, key)
 		}
 		return MetasoImageTaskResponse{}, errors.New("MiniMax H3 任务暂时无法查询。")
+	}
+	if locked && task.ReadyToDequeue() {
+		// Clean up receipts queued by older gateways as well as restored ones.
+		if err := s.syncMetasoImageReceipt(ctx, task); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
+		if task.Completed != nil {
+			return *task.Completed, nil
+		}
 	}
 	if task.Failed != nil && !task.RefundPending && (!background || task.Settled) {
 		return metasoImageFailed(task.TaskID, task.Failed), nil
@@ -345,7 +359,8 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	if task.Failed != nil {
 		return s.recheckMetasoImage(ctx, store, task, now, providerTerminal, upstreamStatus)
 	}
-	if task.BillingPending && out.Status == "completed" {
+	repo := s.metasoImageReceipts()
+	if out.Status == "completed" && (task.BillingPending || repo != nil) {
 		applied, _ := s.metasoImageBillingApplied(ctx, task)
 		if applied {
 			task.BillingPending = false
@@ -366,12 +381,13 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		return s.commitMetasoImageFailure(ctx, store, task, now)
 	}
 	if out.Status == "completed" {
-		if repo := s.metasoImageReceipts(); repo != nil {
+		if repo != nil {
 			completed, err := repo.CompleteMetasoImage(ctx, task, out, metasoMediaRetention)
 			if err != nil {
+				_, _ = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 				return MetasoImageTaskResponse{}, err
 			}
-			s.syncCompletedMetasoImage(ctx, completed)
+			s.syncSettledMetasoImage(ctx, completed)
 			return *completed.Completed, nil
 		}
 		if err := s.settleMetasoImage(ctx, task, out); err != nil {
@@ -388,9 +404,9 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	return out, err
 }
 
-func (s *OpenAIGatewayService) syncCompletedMetasoImage(ctx context.Context, task *MetasoMediaTask) {
+func (s *OpenAIGatewayService) syncSettledMetasoImage(ctx context.Context, task *MetasoMediaTask) {
 	if err := s.syncMetasoImageReceipt(ctx, task); err != nil {
-		slog.Warn("h3_image_completion_sync_pending", "task_id", task.TaskID)
+		slog.Warn("h3_image_terminal_sync_pending", "task_id", task.TaskID)
 	}
 }
 
@@ -401,13 +417,15 @@ func (s *OpenAIGatewayService) commitMetasoImageFailure(ctx context.Context, sto
 			if repo := s.metasoImageReceipts(); repo != nil {
 				durable, readErr := repo.GetMetasoImageReceipt(ctx, task.Key, "")
 				if readErr != nil {
+					_, _ = store.UpdateMetasoMediaTask(ctx, task, now.Add(metasoMediaPollInterval), metasoMediaRetention, "")
 					return MetasoImageTaskResponse{}, readErr
 				}
 				if durable != nil && durable.Completed != nil {
-					s.syncCompletedMetasoImage(ctx, durable)
+					s.syncSettledMetasoImage(ctx, durable)
 					return *durable.Completed, nil
 				}
 			}
+			_, _ = store.UpdateMetasoMediaTask(ctx, task, now.Add(metasoMediaPollInterval), metasoMediaRetention, "")
 			return MetasoImageTaskResponse{}, err
 		}
 		slog.Warn("h3_image_refund_pending", "task_id", task.TaskID, "account_id", task.AccountID)
@@ -416,15 +434,10 @@ func (s *OpenAIGatewayService) commitMetasoImageFailure(ctx context.Context, sto
 	}
 	task.RefundPending = false
 	task.BillingPending = false
-	next := time.Time{}
-	if task.Settled {
-		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
-			return MetasoImageTaskResponse{}, err
-		}
-	} else {
-		next = now.Add(metasoMediaRecheckDelay)
+	if task.ReadyToDequeue() {
+		return out, s.syncMetasoImageReceipt(ctx, task)
 	}
-	_, err := store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
+	_, err := store.UpdateMetasoMediaTask(ctx, task, now.Add(metasoMediaRecheckDelay), metasoMediaRetention, "")
 	return out, err
 }
 
@@ -449,10 +462,13 @@ func (s *OpenAIGatewayService) RecordMetasoImageUsage(ctx context.Context, input
 			return MetasoImageTaskResponse{}, readErr
 		}
 		if durable != nil && durable.Completed != nil {
-			s.syncCompletedMetasoImage(ctx, durable)
+			s.syncSettledMetasoImage(ctx, durable)
 			return *durable.Completed, nil
 		}
 		if durable != nil && durable.Failed != nil {
+			if durable.ReadyToDequeue() {
+				s.syncSettledMetasoImage(ctx, durable)
+			}
 			return metasoImageFailed(taskID, durable.Failed), nil
 		}
 		if durable != nil && task == nil {

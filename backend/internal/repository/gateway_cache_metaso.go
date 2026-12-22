@@ -70,13 +70,29 @@ func (c *gatewayCache) ReleaseMetasoMediaLease(ctx context.Context, lease servic
 
 var trackMetasoMediaTask = redis.NewScript(`
 	local previous = redis.call('GET', KEYS[1])
+	if ARGV[8] == '1' then
+		local ttl = tonumber(ARGV[2])
+		if previous then
+			local remaining = redis.call('TTL', KEYS[1])
+			if remaining >= 0 then ttl = math.max(1, remaining) end
+		end
+		if ARGV[7] ~= '' then
+			redis.call('SET', KEYS[5], ARGV[4], 'EX', ttl)
+		end
+		redis.call('ZREM', KEYS[2], ARGV[4])
+		redis.call('ZREM', KEYS[3], ARGV[6])
+		redis.call('ZREM', KEYS[4], ARGV[6])
+		redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
+		if previous then return 0 end
+		return 1
+	end
 	if previous then
 		if ARGV[7] ~= '' then
 			local task = cjson.decode(previous)
 			if task.SubmissionKey == ARGV[7] and task.Lease.ID == ARGV[6] then
 				local ttl = redis.call('TTL', KEYS[1])
 				if ttl > 0 then redis.call('SET', KEYS[5], ARGV[4], 'EX', ttl) end
-				if not task.Settled then redis.call('ZADD', KEYS[2], 'NX', ARGV[3], ARGV[4]) end
+				if not task.Settled or task.RefundPending then redis.call('ZADD', KEYS[2], 'NX', ARGV[3], ARGV[4]) end
 			end
 		end
 		return 0
@@ -97,9 +113,13 @@ func (c *gatewayCache) TrackMetasoMediaTask(ctx context.Context, task *service.M
 		return false, err
 	}
 	keys := metasoLeaseKeys(task.Lease)
+	terminal := "0"
+	if task.ReadyToDequeue() {
+		terminal = "1"
+	}
 	added, err := trackMetasoMediaTask.Run(ctx, c.rdb,
 		[]string{metasoMediaPrefix + "task:" + task.Key, metasoMediaDueKey, keys[0], keys[2], metasoMediaPrefix + "image_request:" + task.SubmissionKey},
-		data, int64(ttl.Seconds()), due.UnixMilli(), task.Key, task.CreatedAt.Add(ttl).UnixMilli(), task.Lease.ID, task.SubmissionKey).Int()
+		data, int64(ttl.Seconds()), due.UnixMilli(), task.Key, task.CreatedAt.Add(ttl).UnixMilli(), task.Lease.ID, task.SubmissionKey, terminal).Int()
 	return added == 1, err
 }
 
