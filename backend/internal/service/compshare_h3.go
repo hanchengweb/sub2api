@@ -563,6 +563,23 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	if a.Proxy != nil && a.ProxyID != nil {
 		proxy = a.Proxy.URL()
 	}
+	var lease MetasoMediaLease
+	if endpoint == GrokMediaEndpointVideosGenerations && a.IsMetasoH3Account() {
+		lease, err = s.acquireMetasoMedia(ctx, a)
+		if err != nil {
+			if snap.Verify {
+				return nil, err
+			}
+			if settleErr := s.settleCompShareH3(ctx, snap, "submission_rejected", "", 0); settleErr != nil {
+				return nil, settleErr
+			}
+			var failure *MetasoImageFailure
+			if errors.As(err, &failure) {
+				c.JSON(failure.HTTPStatus, gin.H{"status": "failed", "error": failure})
+			}
+			return nil, err
+		}
+	}
 	resp, err := s.httpUpstream.Do(req, proxy, a.ID, a.Concurrency)
 	if err != nil {
 		if isStatusQuery {
@@ -573,6 +590,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		// 秘塔：连接建立前就失败，请求一个字节都没发出，上游不可能建单，可以放心换另一家。
 		// CompShare 的行为保持原样（一律当作结果未知）。
 		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify && a.IsMetasoH3Account() && isH3PreSendTransportError(err) {
+			s.releaseMetasoMedia(ctx, lease)
 			s.tempUnscheduleGrok(ctx, a, 2*time.Minute, "grok upstream temporary error")
 			setOpsUpstreamError(c, 0, "Metaso connection failed before the request was sent", "")
 			s.recordH3UpstreamEvidence(c, a, snap, endpoint, 0, nil, []byte(err.Error()), "connection_failed_before_send")
@@ -604,6 +622,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		}
 		evidenceReason := "http_error_unknown_outcome"
 		if outcome != h3SubmissionUnknown {
+			if lease.ID != "" {
+				s.releaseMetasoMedia(ctx, lease)
+			}
 			evidenceReason = "http_error_no_task"
 		}
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, evidenceReason)
@@ -643,6 +664,9 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	// 查询时只留证据，绝不据此判任务失败或退款。重放校验（Verify）里结果仍按不明处理。
 	if biz := h3ParseBusinessError(a, resp.StatusCode, raw); biz != nil {
 		if endpoint == GrokMediaEndpointVideosGenerations && !snap.Verify {
+			if lease.ID != "" {
+				s.releaseMetasoMedia(ctx, lease)
+			}
 			return nil, s.rejectH3BusinessError(ctx, c, a, snap, resp, raw, biz)
 		}
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, resp.StatusCode, resp.Header, raw, "business_error_outcome_unknown")
@@ -663,6 +687,13 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		return nil, errors.New("CompShare task receipt mismatch")
 	}
 	if endpoint == GrokMediaEndpointVideosGenerations {
+		if lease.ID != "" {
+			if err := s.trackMetasoMedia(ctx, &MetasoMediaTask{Key: "video:" + snap.RequestID,
+				TaskID: taskID, AccountID: a.ID, UserID: snap.UserID, APIKeyID: snap.APIKeyID,
+				GroupID: snap.GroupID, Lease: lease, CreatedAt: time.Now(), Video: true}); err != nil {
+				return nil, err
+			}
+		}
 		if err := repo.BindCompShareH3(ctx, snap.RequestID, taskID); err != nil {
 			return nil, err
 		}

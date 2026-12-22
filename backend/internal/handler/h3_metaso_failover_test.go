@@ -20,9 +20,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -116,11 +119,13 @@ type h3ReceiptRepo struct {
 	refunds map[string]float64
 	tasks   map[string]string
 	// createdAt 覆盖回执的提交时间（缺省为零值），用来模拟「提交已过去多久」。
-	createdAt map[string]time.Time
+	createdAt    map[string]time.Time
+	imageCharges map[string]*service.MediaTaskChargeCommand
+	imageRefunds int
 }
 
 func newH3ReceiptRepo() *h3ReceiptRepo {
-	return &h3ReceiptRepo{snaps: map[string]*service.CompShareH3Snapshot{}, status: map[string]string{}, refunds: map[string]float64{}, tasks: map[string]string{}, createdAt: map[string]time.Time{}}
+	return &h3ReceiptRepo{snaps: map[string]*service.CompShareH3Snapshot{}, status: map[string]string{}, refunds: map[string]float64{}, tasks: map[string]string{}, createdAt: map[string]time.Time{}, imageCharges: map[string]*service.MediaTaskChargeCommand{}}
 }
 
 func (r *h3ReceiptRepo) Apply(_ context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
@@ -133,7 +138,21 @@ func (r *h3ReceiptRepo) Apply(_ context.Context, cmd *service.UsageBillingComman
 			r.order = append(r.order, copied.RequestID)
 		}
 	}
+	if cmd.MetasoImageCharge != nil {
+		r.imageCharges[cmd.MetasoImageCharge.TaskKey] = cmd.MetasoImageCharge
+	}
 	return &service.UsageBillingApplyResult{Applied: true}, nil
+}
+
+func (r *h3ReceiptRepo) RefundMetasoImageCharge(_ context.Context, key string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.imageCharges[key]; !ok {
+		return false, nil
+	}
+	delete(r.imageCharges, key)
+	r.imageRefunds++
+	return true, nil
 }
 
 func (r *h3ReceiptRepo) GetCompShareH3(_ context.Context, id string, user, key int64) (*service.CompShareH3Snapshot, error) {
@@ -304,8 +323,10 @@ func newH3FixtureWithSettings(t *testing.T, metasoPriority, compSharePriority in
 	cfg := &config.Config{RunMode: config.RunModeStandard}
 	cfg.Gateway.MaxAccountSwitches = 3
 	billingCache := service.NewBillingCacheService(nil, h3Users{}, nil, nil, nil, nil, cfg, nil)
+	redisClient := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = redisClient.Close() })
 	gateway := service.NewOpenAIGatewayService(
-		accounts, h3UsageLogs{}, receipts, nil, nil, nil, nil, cfg, nil, nil,
+		accounts, h3UsageLogs{}, receipts, nil, nil, nil, repository.NewGatewayCache(redisClient), cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCache, upstream,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, settings, nil,
 	)

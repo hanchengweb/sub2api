@@ -1,0 +1,179 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/redis/go-redis/v9"
+)
+
+const metasoMediaPrefix = "h3_media:"
+const metasoMediaDueKey = metasoMediaPrefix + "due"
+
+var _ service.MetasoMediaStore = (*gatewayCache)(nil)
+
+var pinMetasoImageAccount = redis.NewScript(`
+	local bound = redis.call('GET', KEYS[1])
+	if bound then return tonumber(bound) end
+	if ARGV[1] == '0' then return 0 end
+	redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+	return tonumber(ARGV[1])
+`)
+
+func (c *gatewayCache) PinMetasoImageAccount(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) (int64, error) {
+	key := metasoMediaPrefix + "submit:" + strconv.FormatInt(groupID, 10) + ":" + sessionHash
+	return pinMetasoImageAccount.Run(ctx, c.rdb, []string{key}, accountID, int64(ttl.Seconds())).Int64()
+}
+
+func metasoLeaseKeys(lease service.MetasoMediaLease) []string {
+	return []string{metasoMediaPrefix + "active", metasoMediaPrefix + "uid:",
+		metasoMediaPrefix + "uid:" + lease.UID}
+}
+
+var acquireMetasoMediaLease = redis.NewScript(`
+	for _, key in ipairs(KEYS) do
+		redis.call('ZREMRANGEBYSCORE', key, '-inf', ARGV[1])
+	end
+	local active = redis.call('ZCARD', KEYS[1])
+	if KEYS[2] ~= KEYS[3] then
+		active = redis.call('ZCARD', KEYS[2]) + redis.call('ZCARD', KEYS[3])
+	end
+	if active >= tonumber(ARGV[3]) then return 0 end
+	redis.call('ZADD', KEYS[1], ARGV[2], ARGV[4])
+	redis.call('ZADD', KEYS[3], ARGV[2], ARGV[4])
+	redis.call('EXPIRE', KEYS[1], 691200)
+	redis.call('EXPIRE', KEYS[3], 691200)
+	return 1
+`)
+
+func (c *gatewayCache) AcquireMetasoMediaLease(ctx context.Context, lease service.MetasoMediaLease, limit int, now, expires time.Time) (bool, error) {
+	// Unlabelled accounts share one conservative pool. An unlabelled task may
+	// belong to any configured UID, so it also counts against each named pool.
+	added, err := acquireMetasoMediaLease.Run(ctx, c.rdb, metasoLeaseKeys(lease),
+		now.UnixMilli(), expires.UnixMilli(), limit, lease.ID).Int()
+	return added == 1, err
+}
+
+func (c *gatewayCache) ReleaseMetasoMediaLease(ctx context.Context, lease service.MetasoMediaLease) error {
+	keys := metasoLeaseKeys(lease)
+	_, err := c.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.ZRem(ctx, keys[0], lease.ID)
+		pipe.ZRem(ctx, keys[2], lease.ID)
+		return nil
+	})
+	return err
+}
+
+var trackMetasoMediaTask = redis.NewScript(`
+	if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 0 end
+	redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
+	redis.call('ZADD', KEYS[3], 'XX', ARGV[5], ARGV[6])
+	redis.call('ZADD', KEYS[4], 'XX', ARGV[5], ARGV[6])
+	return 1
+`)
+
+func (c *gatewayCache) TrackMetasoMediaTask(ctx context.Context, task *service.MetasoMediaTask, due time.Time, ttl time.Duration) (bool, error) {
+	data, err := json.Marshal(task)
+	if err != nil {
+		return false, err
+	}
+	keys := metasoLeaseKeys(task.Lease)
+	added, err := trackMetasoMediaTask.Run(ctx, c.rdb,
+		[]string{metasoMediaPrefix + "task:" + task.Key, metasoMediaDueKey, keys[0], keys[2]},
+		data, int64(ttl.Seconds()), due.UnixMilli(), task.Key, task.CreatedAt.Add(ttl).UnixMilli(), task.Lease.ID).Int()
+	return added == 1, err
+}
+
+func (c *gatewayCache) GetMetasoMediaTask(ctx context.Context, key string) (*service.MetasoMediaTask, error) {
+	var task service.MetasoMediaTask
+	data, err := c.rdb.Get(ctx, metasoMediaPrefix+"task:"+key).Bytes()
+	if err != nil {
+		return nil, err
+	}
+	return &task, json.Unmarshal(data, &task)
+}
+
+func (c *gatewayCache) DueMetasoMediaTasks(ctx context.Context, now time.Time, limit int64) ([]string, error) {
+	// Tasks expire after the provider query window. Prune stale set members
+	// even after a prolonged outage so a missing receipt cannot block the queue.
+	if err := c.rdb.ZRemRangeByScore(ctx, metasoMediaDueKey, "-inf",
+		strconv.FormatInt(now.Add(-7*24*time.Hour).UnixMilli(), 10)).Err(); err != nil {
+		return nil, err
+	}
+	return c.rdb.ZRangeByScore(ctx, metasoMediaDueKey, &redis.ZRangeBy{
+		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: limit,
+	}).Result()
+}
+
+var updateMetasoMediaTask = redis.NewScript(`
+	local previous = redis.call('GET', KEYS[1])
+	if not previous then
+		redis.call('ZREM', KEYS[2], ARGV[3])
+		return 0
+	end
+	redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+	if ARGV[2] == '' then
+		redis.call('ZREM', KEYS[2], ARGV[3])
+	else
+		redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
+	end
+	if ARGV[4] ~= '' and not cjson.decode(previous).Settled then
+		local total = redis.call('INCR', KEYS[3])
+		redis.call('EXPIRE', KEYS[3], 7776000)
+		return total
+	end
+	return 0
+`)
+
+func (c *gatewayCache) UpdateMetasoMediaTask(ctx context.Context, task *service.MetasoMediaTask, due time.Time, _ time.Duration, orphanDay string) (int64, error) {
+	data, err := json.Marshal(task)
+	if err != nil {
+		return 0, err
+	}
+	next := ""
+	if !due.IsZero() {
+		next = strconv.FormatInt(due.UnixMilli(), 10)
+	}
+	return updateMetasoMediaTask.Run(ctx, c.rdb,
+		[]string{metasoMediaPrefix + "task:" + task.Key, metasoMediaDueKey, metasoMediaPrefix + "orphans:" + orphanDay},
+		data, next, task.Key, orphanDay).Int64()
+}
+
+func (c *gatewayCache) LockMetasoMedia(ctx context.Context, key, token string, ttl time.Duration) (bool, error) {
+	return c.rdb.SetNX(ctx, metasoMediaPrefix+"lock:"+key, token, ttl).Result()
+}
+
+var unlockMetasoMedia = redis.NewScript(`
+	if redis.call('GET', KEYS[1]) == ARGV[1] then
+		return redis.call('DEL', KEYS[1])
+	end
+	return 0
+`)
+
+func (c *gatewayCache) UnlockMetasoMedia(ctx context.Context, key, token string) error {
+	return unlockMetasoMedia.Run(ctx, c.rdb, []string{metasoMediaPrefix + "lock:" + key}, token).Err()
+}
+
+func (c *gatewayCache) GetMetasoBalance(ctx context.Context, id int64) (*service.MetasoBalance, error) {
+	data, err := c.rdb.Get(ctx, metasoMediaPrefix+"balance:"+strconv.FormatInt(id, 10)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var balance service.MetasoBalance
+	return &balance, json.Unmarshal(data, &balance)
+}
+
+func (c *gatewayCache) CacheMetasoBalance(ctx context.Context, id int64, balance *service.MetasoBalance, ttl time.Duration) error {
+	data, err := json.Marshal(balance)
+	if err != nil {
+		return err
+	}
+	return c.rdb.Set(ctx, metasoMediaPrefix+"balance:"+strconv.FormatInt(id, 10), data, ttl).Err()
+}

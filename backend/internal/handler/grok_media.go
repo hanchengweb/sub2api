@@ -129,6 +129,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 
 	requestInfo := service.ParseGrokMediaRequest(contentType, body)
+	if endpoint == service.GrokMediaEndpointImagesGenerations {
+		resolved, _ := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+		if service.IsMetasoImageModel(requestInfo.Model) || service.IsMetasoImageModel(resolved) {
+			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+			h.Images(c)
+			return
+		}
+	}
 	// MiniMax-H3 走哪条线路由运营在 CRM 配置，不由请求里写的名字决定（已装的旧版桌面端可能直接提交线路名）。
 	// 在入口解析一次并把请求体里的模型名改写成目标线路名，下游（规格校验、选账号、预留、回执）都以改写后的为准。
 	// 顺序：同一幂等键已有回执则沿用原线路 > 管理员测试头 > 运营策略；见 service.ResolveH3Line。

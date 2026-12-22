@@ -113,6 +113,8 @@ func DetectModelPlatform(model string) (string, bool) {
 	}
 
 	switch {
+	case IsMetasoImageModel(normalized):
+		return PlatformGrok, true
 	case strings.HasPrefix(normalized, "anthropic.claude-"),
 		strings.HasPrefix(normalized, "claude-"):
 		return PlatformAnthropic, true

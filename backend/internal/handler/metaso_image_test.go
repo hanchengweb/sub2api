@@ -1,0 +1,120 @@
+//go:build unit
+
+package handler
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestMetasoImageAndVideoShareDispatchSlots(t *testing.T) {
+	f, _ := newMetasoImageHandlerFixture(t)
+	f.upstream.create = func(_ string, attempt int) (int, string, error) {
+		return http.StatusOK, fmt.Sprintf(`{"task_id":"fixture-%d"}`, attempt), nil
+	}
+	for i := 0; i < 11; i++ {
+		rec := f.post(uuid.NewString(), h3TextBody)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	rec := postMetasoImage(f)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = f.post(uuid.NewString(), h3TextBody)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+	require.Len(t, f.upstream.hostPaths(), 12)
+}
+
+func newMetasoImageHandlerFixture(t *testing.T) (*h3Fixture, *mediaQuotaStub) {
+	t.Helper()
+	f := newH3Fixture(t, 10, 20)
+	t.Cleanup(f.cleanup)
+	f.accounts.accounts[0].Credentials["model_mapping"].(map[string]any)[service.MetasoImageModel] = service.MetasoImageModel
+	// The other account also advertises the image model. It must never receive
+	// a request for this provider's model, even when the selected line fails.
+	f.accounts.accounts[1].Credentials["model_mapping"].(map[string]any)[service.MetasoImageModel] = service.MetasoImageModel
+	f.apiKey.User.AccountType = "organization_service"
+	f.apiKey.User.OrganizationID = "school-fixture"
+	price := 2.5
+	f.apiKey.Group.ImagePrice1K = &price
+	quota := &mediaQuotaStub{enabled: true}
+	f.handler.mediaQuota = quota
+	f.gateway.StartMetasoMediaReconciliation(quota)
+	t.Cleanup(f.gateway.StopMetasoMediaReconciliation)
+	f.router.POST("/v1/images/generations", f.handler.OrganizationMediaQuotaMiddleware(), f.handler.GrokImages)
+	f.router.GET("/v1/images/generations/:task_id", f.handler.OrganizationMediaQuotaMiddleware(), f.handler.ImageGenerationTask)
+	return f, quota
+}
+
+func postMetasoImage(f *h3Fixture) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(
+		`{"model":"MiniMax-H3-Image","prompt":"纸船","size":"16:9","resolution":"1k","n":5,"callback_url":"https://example.test/callback"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Request-ID", "media-fixture-request")
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestMetasoImageSubmitRejectionsReleaseQuotaWithoutFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		upstreamStatus, gatewayStatus int
+		body, code                    string
+	}{
+		{"trial", 402, 402, `{"type":"error","error":{"code":"image_trial_exhausted","message":"metaso raw"}}`, "insufficient_balance"},
+		{"concurrency", 429, 429, `{"error":{"code":"image_concurrency_limit"}}`, "rate_limit_error"},
+		{"moderation", 422, 422, `{"error":{"code":"1026","message":"秘塔 raw"}}`, "content_rejected"},
+		{"server", 503, 502, `{"error":{"message":"metaso raw"}}`, "image_generation_failed"},
+		{"200 error envelope", 200, 402, `{"type":"error","error":{"http_code":"402","type":"insufficient_balance_error"}}`, "insufficient_balance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, quota := newMetasoImageHandlerFixture(t)
+			f.upstream.create = func(string, int) (int, string, error) { return tc.upstreamStatus, tc.body, nil }
+			rec := postMetasoImage(f)
+			require.Equal(t, tc.gatewayStatus, rec.Code, rec.Body.String())
+			require.Equal(t, "failed", gjson.Get(rec.Body.String(), "status").String())
+			require.Equal(t, tc.code, gjson.Get(rec.Body.String(), "error.code").String())
+			require.NotContains(t, rec.Body.String(), "metaso")
+			require.NotContains(t, rec.Body.String(), "秘塔")
+			require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/image_generation"}, f.upstream.hostPaths())
+			require.Len(t, quota.claims, 1)
+			require.EqualValues(t, 1, quota.claims[0].Units)
+			require.Equal(t, []int64{0}, quota.settlements)
+			require.Empty(t, f.receipts.imageCharges)
+		})
+	}
+}
+
+func TestMetasoImageQueryFailureRefundsOnlyOnce(t *testing.T) {
+	f, quota := newMetasoImageHandlerFixture(t)
+	f.upstream.create = func(string, int) (int, string, error) { return 200, `{"task_id":"image-123"}`, nil }
+	f.upstream.status = func(_, _ string) (int, string) {
+		return 500, `{"type":"error","error":{"message":"metaso raw"}}`
+	}
+	rec := postMetasoImage(f)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"id":"image-123","task_id":"image-123","status":"queued"}`, rec.Body.String())
+	first := f.upstream.snapshot()[0]
+	require.Equal(t, uuid.Version(5), uuid.MustParse(first.IdempotencyKey).Version())
+	require.JSONEq(t, `{"model":"MiniMax-H3-Image","prompt":"纸船","size":"1376x768"}`, string(first.Body))
+	require.Equal(t, []string{"image-123"}, quota.bindings)
+	require.Len(t, f.receipts.imageCharges, 1)
+	for i := 0; i < 2; i++ {
+		lookup := httptest.NewRecorder()
+		f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+		require.Equal(t, http.StatusOK, lookup.Code, lookup.Body.String())
+		require.Equal(t, "failed", gjson.Get(lookup.Body.String(), "status").String())
+		require.NotContains(t, lookup.Body.String(), "metaso")
+	}
+	require.Equal(t, 1, f.receipts.imageRefunds)
+	require.Equal(t, []int64{0}, quota.settlements)
+	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/image_generation",
+		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123"}, f.upstream.hostPaths())
+}

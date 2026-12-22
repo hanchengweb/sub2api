@@ -37,12 +37,7 @@ const (
 var ErrH3VendorIneligible = errors.New("H3 request is not supported by this upstream")
 
 func (a *Account) IsMetasoH3Account() bool {
-	if a == nil || a.Platform != PlatformGrok || a.Type != AccountTypeAPIKey {
-		return false
-	}
-	u, err := url.Parse(strings.TrimSpace(a.GetCredential("base_url")))
-	return err == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "metaso.cn") &&
-		(u.Port() == "" || u.Port() == "443") && u.User == nil && strings.Trim(u.Path, "/") == "" && u.RawQuery == "" && u.Fragment == ""
+	return a.IsMetasoImageAccount() && a.Platform == PlatformGrok
 }
 
 // IsH3VideoAccount 判断账号是否走 H3 异步视频协议（CompShare 或秘塔）。

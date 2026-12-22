@@ -60,6 +60,11 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 			return nil, err
 		}
 	}
+	if cmd.MetasoImageCharge != nil {
+		if err := bindMetasoImageCharge(ctx, tx, cmd); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
