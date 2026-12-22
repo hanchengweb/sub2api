@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -43,22 +44,26 @@ func TestMetasoImageRequestTranslation(t *testing.T) {
 type metasoImagePollStore struct {
 	GatewayCache
 	MetasoMediaStore
-	task       MetasoMediaTask
-	due        time.Time
-	orphanDays []string
-	released   int
-	readErr    error
-	lockErr    error
-	trackErr   error
-	releaseErr error
-	updateErr  error
-	pruned     int
+	task              MetasoMediaTask
+	due               time.Time
+	orphanDays        []string
+	released          int
+	readErr           error
+	lockErr           error
+	trackErr          error
+	releaseErr        error
+	terminalUpdateErr error
+	updateDeadline    time.Time
+	pruned            int
 }
 
-func (m *metasoImagePollStore) TrackMetasoMediaTask(_ context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration) (bool, error) {
+func (m *metasoImagePollStore) TrackMetasoMediaTask(ctx context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if task.ReadyToDequeue() && m.trackErr == nil {
-		if m.releaseErr != nil || m.updateErr != nil {
-			return false, errors.Join(m.releaseErr, m.updateErr)
+		if m.releaseErr != nil || m.terminalUpdateErr != nil {
+			return false, errors.Join(m.releaseErr, m.terminalUpdateErr)
 		}
 		created := m.task.Key == ""
 		m.task, m.due = *task, time.Time{}
@@ -102,10 +107,11 @@ func (m *metasoImagePollStore) PruneMissingMetasoMediaTask(context.Context, stri
 	m.pruned++
 	return nil
 }
-func (m *metasoImagePollStore) UpdateMetasoMediaTask(_ context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration, orphanDay string) (int64, error) {
-	if m.updateErr != nil {
-		return 0, m.updateErr
+func (m *metasoImagePollStore) UpdateMetasoMediaTask(ctx context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration, orphanDay string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
+	m.updateDeadline, _ = ctx.Deadline()
 	m.task = *task
 	m.due = due
 	if orphanDay != "" {
@@ -127,6 +133,7 @@ type metasoImageDurableFixture struct {
 	pending     bool
 	paid        bool
 	billingErr  error
+	checkDebit  func(context.Context) error
 	completeErr error
 	commits     int
 }
@@ -152,9 +159,19 @@ func (m *metasoImageDurableFixture) MarkMetasoImageReceiptSynced(context.Context
 	m.pending = false
 	return nil
 }
-func (m *metasoImageDurableFixture) CompleteMetasoImage(_ context.Context, task *MetasoMediaTask, out MetasoImageTaskResponse, _ time.Duration) (*MetasoMediaTask, error) {
+func (m *metasoImageDurableFixture) CompleteMetasoImage(ctx context.Context, task *MetasoMediaTask, out MetasoImageTaskResponse, _ time.Duration) (*MetasoMediaTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if m.completeErr != nil {
 		return nil, m.completeErr
+	}
+	paid, err := m.MetasoImageBillingApplied(ctx, task.RequestID, task.APIKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if !paid {
+		return nil, ErrMediaQuotaConflict
 	}
 	copy := *task
 	copy.Completed, copy.PendingCompletion, copy.Settled = &out, nil, true
@@ -163,7 +180,15 @@ func (m *metasoImageDurableFixture) CompleteMetasoImage(_ context.Context, task 
 	return m.task, nil
 }
 
-func (m *metasoImageDurableFixture) MetasoImageBillingApplied(context.Context, string, int64) (bool, error) {
+func (m *metasoImageDurableFixture) MetasoImageBillingApplied(ctx context.Context, _ string, _ int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if m.checkDebit != nil {
+		if err := m.checkDebit(ctx); err != nil {
+			return false, err
+		}
+	}
 	return m.billingErr == nil && m.paid, m.billingErr
 }
 
@@ -215,7 +240,7 @@ func TestMetasoImageCompletedLedgerWinsAfterRedisCleanupFailure(t *testing.T) {
 			if fault == "release" {
 				store.releaseErr = errors.New("fixture redis release failure")
 			} else {
-				store.updateErr = errors.New("fixture redis update failure")
+				store.terminalUpdateErr = errors.New("fixture redis update failure")
 			}
 			out, err := gateway.pollMetasoMedia(ctx, key, false)
 			require.NoError(t, err)
@@ -228,7 +253,7 @@ func TestMetasoImageCompletedLedgerWinsAfterRedisCleanupFailure(t *testing.T) {
 			require.Equal(t, out, again)
 			require.True(t, ledger.pending)
 			store.lockErr = nil
-			store.releaseErr, store.updateErr = nil, nil
+			store.releaseErr, store.terminalUpdateErr = nil, nil
 			// A provider outage would now trigger timeout handling if the
 			// polling path ignored the committed PostgreSQL result.
 			gateway.accountRepo = metasoImagePollAccount{err: errors.New("fixture provider unavailable")}
@@ -316,6 +341,82 @@ func TestMetasoImageBillingReadFailureKeepsSuccessfulOutputPastTimeout(t *testin
 	require.Equal(t, out, again)
 	require.Equal(t, 1, ledger.commits)
 	require.Zero(t, ledger.refunds)
+}
+
+func TestMetasoImageSavesSuccessfulOutputBeforeBillingFailure(t *testing.T) {
+	secondReadErr := errors.New("fixture billing read inside completion transaction unavailable")
+	for _, test := range []struct {
+		name        string
+		expireFirst bool
+		wantErr     error
+	}{
+		{name: "first check exhausts its deadline", expireFirst: true, wantErr: context.DeadlineExceeded},
+		{name: "second check inside transaction fails", wantErr: secondReadErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				key := OpenAIImageTaskSessionHash("123", 1, 2)
+				accepted := MetasoMediaTask{Key: key, TaskID: "123", RequestID: "original", AccountID: 5,
+					UserID: 1, APIKeyID: 2, CreatedAt: now.Add(-metasoImageWait - time.Minute)}
+				store := &metasoImagePollStore{task: accepted, due: now}
+				ledger := &metasoImageDurableFixture{task: &accepted, paid: true}
+				const signedURL = "https://files.metaso.cn/image?expires=1&signature=x"
+				checks := 0
+				ledger.checkDebit = func(ctx context.Context) error {
+					checks++
+					require.NotNil(t, store.task.PendingCompletion)
+					require.Equal(t, []metasoImageResult{{URL: signedURL}}, store.task.PendingCompletion.Data)
+					require.False(t, store.due.Before(now.Add(metasoMediaPollInterval)))
+					debitDeadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.False(t, store.updateDeadline.IsZero())
+					require.True(t, store.updateDeadline.Before(debitDeadline))
+					if test.expireFirst {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					if checks == 2 {
+						return secondReadErr
+					}
+					return nil
+				}
+				upstream := &httpUpstreamStub{resp: &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+					`{"task":{"id":"123","status":"succeeded","content":{"url":"` + signedURL + `"}}}`))}}
+				gateway := &OpenAIGatewayService{cache: store, accountRepo: metasoImagePollAccount{}, usageBillingRepo: ledger, httpUpstream: upstream}
+
+				out, err := gateway.pollMetasoMedia(t.Context(), key, false)
+				require.ErrorIs(t, err, test.wantErr)
+				require.Empty(t, out)
+				require.NotNil(t, store.task.PendingCompletion)
+				require.Nil(t, store.task.Failed)
+				require.False(t, store.task.RefundPending)
+				require.False(t, store.task.Settled)
+				require.Zero(t, ledger.commits)
+				require.Zero(t, ledger.refunds)
+				if test.expireFirst {
+					require.Equal(t, 1, checks)
+					require.Equal(t, 15*time.Second, time.Since(now))
+				} else {
+					require.Equal(t, 2, checks)
+				}
+
+				ledger.checkDebit = nil
+				gateway.accountRepo = metasoImagePollAccount{err: errors.New("fixture provider unavailable")}
+				out, err = gateway.pollMetasoMedia(t.Context(), key, true)
+				require.NoError(t, err)
+				require.Equal(t, "completed", out.Status)
+				require.Equal(t, []metasoImageResult{{URL: signedURL}}, out.Data)
+				require.Nil(t, store.task.PendingCompletion)
+				require.True(t, store.due.IsZero())
+				again, err := gateway.pollMetasoMedia(t.Context(), key, false)
+				require.NoError(t, err)
+				require.Equal(t, out, again)
+				require.Equal(t, 1, ledger.commits)
+				require.Zero(t, ledger.refunds)
+			})
+		})
+	}
 }
 
 func TestMetasoImageSimpleModeForwardGuard(t *testing.T) {

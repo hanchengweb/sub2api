@@ -17,6 +17,7 @@ const (
 	metasoImageWait         = 15 * time.Minute
 	metasoMediaRecheckDelay = 2 * time.Minute
 	metasoMediaPollInterval = 30 * time.Second
+	metasoMediaCacheTimeout = 3 * time.Second
 	metasoMediaRetention    = 7 * 24 * time.Hour
 )
 
@@ -371,20 +372,27 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		return s.recheckMetasoImage(ctx, store, task, now, providerTerminal, upstreamStatus)
 	}
 	repo := s.metasoImageReceipts()
-	if out.Status == "completed" && (task.BillingPending || repo != nil) {
-		applied, err := s.metasoImageBillingApplied(ctx, task)
+	if out.Status == "completed" {
+		// Save the verified result and next poll before either billing check can fail.
+		task.PendingCompletion = &out
+		cacheCtx, cacheCancel := context.WithTimeout(context.WithoutCancel(ctx), metasoMediaCacheTimeout)
+		_, err := store.UpdateMetasoMediaTask(cacheCtx, task, next, metasoMediaRetention, "")
+		cacheCancel()
 		if err != nil {
-			// Keep the verified result across retries without exposing it before billing.
-			task.PendingCompletion = &out
-			_, retryErr := store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
-			return MetasoImageTaskResponse{}, errors.Join(err, retryErr)
+			return MetasoImageTaskResponse{}, err
 		}
-		if applied {
-			task.BillingPending = false
-		} else {
-			task.PendingCompletion = nil
-			out = newMetasoImageTaskResponse(task.TaskID, "running")
-			terminal = false
+		if task.BillingPending || repo != nil {
+			applied, err := s.metasoImageBillingApplied(ctx, task)
+			if err != nil {
+				return MetasoImageTaskResponse{}, err
+			}
+			if applied {
+				task.BillingPending = false
+			} else {
+				task.PendingCompletion = nil
+				out = newMetasoImageTaskResponse(task.TaskID, "running")
+				terminal = false
+			}
 		}
 	}
 	if !terminal && now.Sub(task.CreatedAt) >= metasoImageWait {
@@ -402,14 +410,12 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		if repo != nil {
 			completed, err := repo.CompleteMetasoImage(ctx, task, out, metasoMediaRetention)
 			if err != nil {
-				_, _ = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 				return MetasoImageTaskResponse{}, err
 			}
 			s.syncSettledMetasoImage(ctx, completed)
 			return *completed.Completed, nil
 		}
 		if err := s.settleMetasoImage(ctx, task, out); err != nil {
-			_, _ = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 			return MetasoImageTaskResponse{}, err
 		}
 		task.Settled, task.PendingCompletion = true, nil
@@ -423,6 +429,8 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 }
 
 func (s *OpenAIGatewayService) syncSettledMetasoImage(ctx context.Context, task *MetasoMediaTask) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metasoMediaCacheTimeout)
+	defer cancel()
 	if err := s.syncMetasoImageReceipt(ctx, task); err != nil {
 		slog.Warn("h3_image_terminal_sync_pending", "task_id", task.TaskID)
 	}
