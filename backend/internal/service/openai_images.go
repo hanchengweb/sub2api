@@ -62,6 +62,8 @@ type OpenAIImagesUpload struct {
 }
 
 type OpenAIImagesRequest struct {
+	metasoBody    []byte
+	metasoTier    string
 	Endpoint      string
 	ContentType   string
 	Multipart     bool
@@ -222,11 +224,28 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 	}
 
 	applyOpenAIImagesDefaults(req)
+	if resolved, ok := ResolvedUpstreamModelFromContext(c.Request.Context()); ok && IsMetasoImageModel(resolved) {
+		req.Model = MetasoImageModel
+	}
 	if requiresGPTImage26TokenUsage(req.Model) && req.Stream {
 		return nil, fmt.Errorf("this image model currently requires stream=false for usage verification")
 	}
 	if err := validateOpenAIImagesModel(req.Model); err != nil {
 		return nil, err
+	}
+	if IsMetasoImageModel(req.Model) {
+		if req.Multipart || req.Stream || req.IsEdits() {
+			return nil, fmt.Errorf("MiniMax H3 需要非流式 JSON 图片生成请求。")
+		}
+		var err error
+		req.metasoBody, req.metasoTier, err = buildMetasoImageBody(body)
+		if err != nil {
+			return nil, err
+		}
+		for _, image := range gjson.GetBytes(req.metasoBody, "images").Array() {
+			req.InputImageURLs = append(req.InputImageURLs, image.Get("image_url").String())
+		}
+		return req, nil
 	}
 	if err := s.validateOpenAIImagesQuality(c, req); err != nil {
 		return nil, err
@@ -521,7 +540,7 @@ func (s *OpenAIGatewayService) validateOpenAIImagesQuality(c *gin.Context, req *
 }
 
 func isOpenAIImageGenerationModel(model string) bool {
-	return IsGPTImageGenerationModel(model) ||
+	return IsMetasoImageModel(model) || IsGPTImageGenerationModel(model) ||
 		isGrokImageGenerationModel(model) ||
 		isThirdPartyImageGenerationModel(model)
 }
@@ -679,10 +698,18 @@ func (s *OpenAIGatewayService) ResolveOpenAIImageTaskAccount(ctx context.Context
 	}
 	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
 	if err != nil || accountID <= 0 {
-		return nil, fmt.Errorf("openai image task binding not found")
+		store := s.metasoMediaStore()
+		if store == nil {
+			return nil, fmt.Errorf("openai image task binding not found")
+		}
+		task, taskErr := store.GetMetasoMediaTask(ctx, OpenAIImageTaskSessionHash(taskID, userID, apiKeyID))
+		if taskErr != nil || task == nil || task.GroupID != derefGroupID(groupID) {
+			return nil, fmt.Errorf("openai image task binding not found")
+		}
+		accountID = task.AccountID
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil || account.Platform != PlatformOpenAI {
+	if err != nil || account == nil || (account.Platform != PlatformOpenAI && !account.IsMetasoImageAccount()) {
 		return nil, fmt.Errorf("openai image task account not found")
 	}
 	return account, nil
@@ -837,6 +864,20 @@ func OpenAIImageTaskFailed(body []byte) bool { return MediaTaskFailedFromBody(bo
 
 // ForwardOpenAIImageTask 代理异步图片任务的状态查询，并返回上游响应体供调用方判定终态。
 func (s *OpenAIGatewayService) ForwardOpenAIImageTask(ctx context.Context, c *gin.Context, account *Account, taskID string) ([]byte, error) {
+	if account.IsMetasoImageAccount() {
+		key := getAPIKeyFromContext(c)
+		if key == nil {
+			return nil, fmt.Errorf("MiniMax H3 任务暂时无法查询。")
+		}
+		SetActualOpenAIUpstreamEndpoint(c, metasoImageQueryPath+":task_id")
+		out, err := s.pollMetasoMedia(ctx, OpenAIImageTaskSessionHash(taskID, key.UserID, key.ID), false)
+		if err != nil {
+			return nil, err
+		}
+		body := marshalMetasoImageTask(out)
+		c.Data(http.StatusOK, "application/json", body)
+		return body, nil
+	}
 	if account == nil || account.Platform != PlatformOpenAI {
 		return nil, fmt.Errorf("openai image task account is invalid")
 	}
@@ -906,6 +947,19 @@ func (s *OpenAIGatewayService) ForwardImages(
 ) (*OpenAIForwardResult, error) {
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
+	}
+	if IsMetasoImageModel(parsed.Model) {
+		if parsed.Multipart || parsed.Stream || parsed.IsEdits() {
+			return nil, &MetasoImageFailure{400, "invalid_request_error", "MiniMax H3 需要非流式 JSON 图片生成请求。"}
+		}
+		key := getAPIKeyFromContext(c)
+		if !account.IsMetasoImageAccount() || key == nil || key.User == nil {
+			return nil, metasoImageFailure(0, nil)
+		}
+		return s.forwardMetasoImage(ctx, c, account, key, parsed, body)
+	}
+	if account.IsMetasoImageAccount() || IsMetasoImageModel(channelMappedModel) {
+		return nil, metasoImageFailure(0, nil)
 	}
 	switch account.Type {
 	case AccountTypeAPIKey:

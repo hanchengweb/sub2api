@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -37,12 +38,7 @@ const (
 var ErrH3VendorIneligible = errors.New("H3 request is not supported by this upstream")
 
 func (a *Account) IsMetasoH3Account() bool {
-	if a == nil || a.Platform != PlatformGrok || a.Type != AccountTypeAPIKey {
-		return false
-	}
-	u, err := url.Parse(strings.TrimSpace(a.GetCredential("base_url")))
-	return err == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "metaso.cn") &&
-		(u.Port() == "" || u.Port() == "443") && u.User == nil && strings.Trim(u.Path, "/") == "" && u.RawQuery == "" && u.Fragment == ""
+	return a.IsMetasoImageAccount() && a.Platform == PlatformGrok
 }
 
 // IsH3VideoAccount 判断账号是否走 H3 异步视频协议（CompShare 或秘塔）。
@@ -150,10 +146,10 @@ func metasoH3ContentURL(body []byte) (string, error) {
 	if gjson.GetBytes(body, "task.status").String() != "succeeded" {
 		return "", errors.New("H3 video is not ready")
 	}
-	u, err := url.Parse(gjson.GetBytes(body, "task.content.url").String())
-	if err != nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") ||
-		!metasoH3ContentHosts[strings.ToLower(u.Hostname())] || !strings.HasPrefix(u.Path, "/api/minimax/v2/video_generation/") {
-		return "", errors.New("Metaso returned an unsupported video content URL")
+	raw := gjson.GetBytes(body, "task.content.url").String()
+	u, err := url.Parse(raw)
+	if err != nil || !validMetasoSignedURL(u) || !strings.HasPrefix(u.Path, "/api/minimax/v2/video_generation/") {
+		return "", errors.New("视频下载链接暂时不可用")
 	}
 	return u.String(), nil
 }
@@ -219,9 +215,12 @@ const (
 )
 
 func h3ClassifySubmission(a *Account, status int) h3SubmissionOutcome {
+	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests {
+		return h3SubmissionReject
+	}
 	if a.IsMetasoH3Account() {
 		switch status {
-		case 400, 401, 402, 403, 429:
+		case 400, 401, 403:
 			return h3SubmissionFailover
 		case 422:
 			return h3SubmissionReject
@@ -229,7 +228,7 @@ func h3ClassifySubmission(a *Account, status int) h3SubmissionOutcome {
 		return h3SubmissionUnknown
 	}
 	switch status {
-	case 401, 403, 429:
+	case 401, 403:
 		return h3SubmissionFailover
 	case 400, 422:
 		return h3SubmissionReject
@@ -240,6 +239,12 @@ func h3ClassifySubmission(a *Account, status int) h3SubmissionOutcome {
 // 拒绝信息不得暴露上游身份细节：401/402/403 是我们自己的凭据或余额问题，对用户统一报上游暂不可用。
 // 优云一侧沿用原来的 HTTP 状态，只把错误码与文案换成中性的（原先写着上游名字）。
 func h3SubmissionRejection(a *Account, status int) (httpStatus int, code, message string) {
+	switch status {
+	case http.StatusPaymentRequired:
+		return http.StatusServiceUnavailable, "h3_upstream_unavailable", h3MsgUnavailable
+	case http.StatusTooManyRequests:
+		return http.StatusTooManyRequests, "h3_upstream_busy", h3MsgBusy
+	}
 	if !a.IsMetasoH3Account() {
 		return status, "h3_request_rejected", h3MsgParams
 	}
@@ -248,8 +253,6 @@ func h3SubmissionRejection(a *Account, status int) (httpStatus int, code, messag
 		return 400, "h3_request_rejected", h3MsgParams
 	case 422:
 		return 422, "h3_content_rejected", h3MsgContent
-	case 429:
-		return 429, "h3_upstream_busy", h3MsgBusy
 	default:
 		return 503, "h3_upstream_unavailable", h3MsgUnavailable
 	}

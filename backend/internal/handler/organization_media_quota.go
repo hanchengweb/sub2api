@@ -24,6 +24,12 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	mediaQuotaRejectedImageKey = "organization_media_h3_image_rejected"
+	mediaQuotaManagedImageKey  = "organization_media_h3_image_managed"
+	mediaQuotaReplayImageKey   = "organization_media_h3_image_replay"
+)
+
 const mediaQuotaClaimKey = "organization_media_quota_claim"
 const mediaQuotaDispatchKey = "organization_media_quota_dispatched"
 
@@ -175,6 +181,11 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 			// Seedance 2 encodes input frames with roles; this does not change output
 			// count or duration. Keep the existing single-video and fixed-second guards.
 			allowed["image_with_roles"] = kind == "video" && (model == "seedance-2" || model == "seedance-2-fast" || model == "seedance-2-mini")
+			resolved, _ := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+			h3Image := kind == "image" && (service.IsMetasoImageModel(model) || service.IsMetasoImageModel(resolved))
+			if h3Image {
+				allowed["callback_url"] = true
+			}
 			validFields := true
 			gjson.ParseBytes(body).ForEach(func(k, v gjson.Result) bool {
 				if !allowed[k.String()] {
@@ -195,7 +206,7 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 				return
 			}
 			units := int64(1)
-			if kind == "image" {
+			if kind == "image" && !h3Image {
 				n := gjson.GetBytes(body, "n")
 				if n.Exists() {
 					if n.Type != gjson.Number || n.Float() != float64(n.Int()) || n.Int() < 1 || n.Int() > 10 {
@@ -204,7 +215,7 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 					}
 					units = n.Int()
 				}
-			} else {
+			} else if kind == "video" {
 				if n := gjson.GetBytes(body, "n"); n.Exists() && (n.Type != gjson.Number || n.Float() != 1) {
 					mediaQuotaError(c, service.ErrMediaQuotaConflict)
 					return
@@ -247,12 +258,16 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 				return
 			}
 			if reservation != nil && reservation.Replay {
-				if reservation.TaskID != "" {
+				if h3Image && (reservation.TaskID != "" || reservation.Status == "reserved" || reservation.Status == "submitted") {
+					c.Set(mediaQuotaReplayImageKey, reservation.TaskID)
+					c.Set(mediaQuotaManagedImageKey, true)
+				} else if reservation.TaskID != "" {
 					c.AbortWithStatusJSON(202, gin.H{"id": reservation.TaskID, "object": "generation.task", "status": reservation.Status, "quota_replay": true})
 					return
+				} else {
+					mediaQuotaError(c, service.ErrMediaQuotaConflict)
+					return
 				}
-				mediaQuotaError(c, service.ErrMediaQuotaConflict)
-				return
 			}
 			c.Set(mediaQuotaClaimKey, claim)
 		}
@@ -332,7 +347,7 @@ func (h *OpenAIGatewayHandler) beginMediaQuotaDispatch(c *gin.Context) bool {
 }
 
 func (h *OpenAIGatewayHandler) recordMediaQuotaOutcome(c *gin.Context, userID int64, requestID, taskID, kind string, status int, body []byte, truncated bool) {
-	if h.mediaQuota == nil {
+	if h.mediaQuota == nil || c.GetBool(mediaQuotaManagedImageKey) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 10*time.Second)
@@ -344,7 +359,7 @@ func (h *OpenAIGatewayHandler) recordMediaQuotaOutcome(c *gin.Context, userID in
 	}
 	if status >= 400 {
 		dispatched, _ := c.Get(mediaQuotaDispatchKey)
-		if requestID != "" && (dispatched != true || status == 400 || status == 401 || status == 403 || status == 404 || status == 422 || status == 429) {
+		if requestID != "" && (c.GetBool(mediaQuotaRejectedImageKey) || dispatched != true || status == 400 || status == 401 || status == 403 || status == 404 || status == 422 || status == 429) {
 			fail(h.mediaQuota.Settle(ctx, userID, requestID, taskID, 0, "submission_rejected"))
 		}
 		return

@@ -308,7 +308,7 @@ func TestH3QueryWithoutTaskIDIsUnchanged(t *testing.T) {
 
 	require.Equal(t, http.StatusAccepted, recorder.Code, recorder.Body.String())
 	require.Equal(t,
-		`{"id":"`+receipts[0].RequestID+`","message":"Submission receipt is unknown; query this original request only","request_id":"`+receipts[0].RequestID+`","status":"unknown"}`,
+		`{"id":"`+receipts[0].RequestID+`","message":"视频任务状态暂未确认，请继续查询原任务编号。","request_id":"`+receipts[0].RequestID+`","status":"unknown"}`,
 		recorder.Body.String())
 	require.Equal(t, []string{h3CompSharePost}, f.upstream.hostPaths(), "no upstream query was made")
 	require.Empty(t, f.receipts.status[receipts[0].RequestID])

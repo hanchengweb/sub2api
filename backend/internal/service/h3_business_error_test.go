@@ -39,7 +39,7 @@ func TestH3ParseBusinessErrorRecognisesOnlyDefiniteNonCreation(t *testing.T) {
 		{"226601 arrears", compShare, 200, `{"RetCode":226601,"Message":"x"}`, false, h3BizAccount, h3SubmissionFailover, 30 * time.Minute, h3ParkReasonAccount},
 		{"226602 expired", compShare, 200, `{"RetCode":226602,"Message":"x"}`, false, h3BizAccount, h3SubmissionFailover, 30 * time.Minute, h3ParkReasonAccount},
 		{"226606 not verified", compShare, 200, `{"RetCode":226606,"Message":"x"}`, false, h3BizAccount, h3SubmissionFailover, 30 * time.Minute, h3ParkReasonAccount},
-		{"226604 capacity", compShare, 200, `{"RetCode":226604,"Message":"x"}`, false, h3BizRateLimit, h3SubmissionFailover, 0, ""},
+		{"226604 capacity", compShare, 200, `{"RetCode":226604,"Message":"x"}`, false, h3BizRateLimit, h3SubmissionReject, 0, ""},
 		// CompShare：表里没有的码按保守规则
 		{"unknown code", compShare, 200, `{"RetCode":299999,"Message":"x"}`, false, h3BizUnclassified, h3SubmissionReject, 0, ""},
 		{"negative code", compShare, 200, `{"RetCode":-1,"Message":"x"}`, false, h3BizUnclassified, h3SubmissionReject, 0, ""},
@@ -68,8 +68,8 @@ func TestH3ParseBusinessErrorRecognisesOnlyDefiniteNonCreation(t *testing.T) {
 		{"numeric task id", compShare, 200, `{"RetCode":226639,"task_id":12345}`, true, "", 0, 0, ""},
 		{"nil account", nil, 200, spaceFull, true, "", 0, 0, ""},
 		// 秘塔：2xx 的错误封装折算成与 HTTP 状态相同的分类
-		{"metaso 402 envelope", metaso, 200, `{"type":"error","error":{"type":"insufficient_balance_error","http_code":"402"}}`, false, h3BizBalance, h3SubmissionFailover, 0, ""},
-		{"metaso 429 envelope", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"429"}}`, false, h3BizRateLimit, h3SubmissionFailover, 0, ""},
+		{"metaso 402 envelope", metaso, 200, `{"type":"error","error":{"type":"insufficient_balance_error","http_code":"402"}}`, false, h3BizBalance, h3SubmissionReject, 0, ""},
+		{"metaso 429 envelope", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"429"}}`, false, h3BizRateLimit, h3SubmissionReject, 0, ""},
 		{"metaso 422 envelope", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"422"}}`, false, h3BizContent, h3SubmissionReject, 0, ""},
 		{"metaso 401 envelope", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"401"}}`, false, h3BizAccount, h3SubmissionFailover, 0, ""},
 		{"metaso 403 envelope", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"403"}}`, false, h3BizAccount, h3SubmissionFailover, 0, ""},
@@ -78,8 +78,8 @@ func TestH3ParseBusinessErrorRecognisesOnlyDefiniteNonCreation(t *testing.T) {
 		{"metaso 404 envelope stays unknown", metaso, 200, `{"type":"error","error":{"type":"x","http_code":"404"}}`, true, "", 0, 0, ""},
 		{"metaso envelope without http_code stays unknown", metaso, 200, `{"type":"error","error":{"type":"x"}}`, true, "", 0, 0, ""},
 		{"metaso envelope with a task id stays unknown", metaso, 200, `{"type":"error","error":{"http_code":"402"},"task_id":"task-x"}`, true, "", 0, 0, ""},
-		{"metaso base_resp 1008", metaso, 200, `{"base_resp":{"status_code":1008,"status_msg":"x"}}`, false, h3BizBalance, h3SubmissionFailover, 0, ""},
-		{"metaso base_resp 1002", metaso, 200, `{"base_resp":{"status_code":1002,"status_msg":"x"}}`, false, h3BizRateLimit, h3SubmissionFailover, 0, ""},
+		{"metaso base_resp 1008", metaso, 200, `{"base_resp":{"status_code":1008,"status_msg":"x"}}`, false, h3BizBalance, h3SubmissionReject, 0, ""},
+		{"metaso base_resp 1002", metaso, 200, `{"base_resp":{"status_code":1002,"status_msg":"x"}}`, false, h3BizRateLimit, h3SubmissionReject, 0, ""},
 		{"metaso base_resp 1004", metaso, 200, `{"base_resp":{"status_code":1004,"status_msg":"x"}}`, false, h3BizAccount, h3SubmissionFailover, 0, ""},
 		{"metaso base_resp 1026", metaso, 200, `{"base_resp":{"status_code":1026,"status_msg":"x"}}`, false, h3BizContent, h3SubmissionReject, 0, ""},
 		{"metaso base_resp 2013", metaso, 200, `{"base_resp":{"status_code":2013,"status_msg":"x"}}`, false, h3BizParams, h3SubmissionFailover, 0, ""},
@@ -123,7 +123,6 @@ func TestH3BizPoliciesAreCompleteAndConservative(t *testing.T) {
 		if p.ParkFor > 0 {
 			require.NotEmpty(t, p.ParkReason)
 			require.True(t, h3ParkReasonAllowsReads(p.ParkReason), "%s: a parked H3 account must keep serving existing tasks", category)
-			require.True(t, p.Failover, "%s: an account that cannot take orders must hand the order to another vendor", category)
 		}
 	}
 	require.Len(t, h3BizPolicies, len(categories))
@@ -131,7 +130,8 @@ func TestH3BizPoliciesAreCompleteAndConservative(t *testing.T) {
 		require.False(t, h3BizPolicies[category].Failover, "%s must not be retried on another vendor", category)
 		require.Zero(t, h3BizPolicies[category].ParkFor)
 	}
-	require.True(t, h3BizPolicies[h3BizRateLimit].Failover)
+	require.False(t, h3BizPolicies[h3BizRateLimit].Failover)
+	require.False(t, h3BizPolicies[h3BizBalance].Failover)
 	require.Zero(t, h3BizPolicies[h3BizRateLimit].ParkFor, "rate limits do not park the account")
 	unclassified := h3BizPolicies[h3BizUnclassified]
 	require.False(t, unclassified.Failover)

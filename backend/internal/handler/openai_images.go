@@ -70,7 +70,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	parsed, err := h.gatewayService.ParseOpenAIImagesRequest(c, body)
 	if err != nil {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "图片生成参数有误，请检查模型、描述、尺寸和参考图。")
 		return
 	}
 	requestModel := parsed.Model
@@ -80,7 +80,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	if resolvedModel, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok {
 		routingModel = resolvedModel
 	}
-	if !compositeTargetPlatformAllowed(c, apiKey, requestModel, service.PlatformOpenAI) {
+	h3Image := service.IsMetasoImageModel(requestModel) || service.IsMetasoImageModel(routingModel)
+	platform := effectiveAPIKeyPlatform(c, apiKey)
+	if (!h3Image && !compositeTargetPlatformAllowed(c, apiKey, requestModel, service.PlatformOpenAI)) ||
+		(h3Image && platform != service.PlatformGrok && platform != service.PlatformOpenAI) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
@@ -99,6 +102,12 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 		return
 	}
+	if h3Image {
+		if failure := h.gatewayService.MetasoImageSubmissionFailure(); failure != nil {
+			c.JSON(failure.HTTPStatus, service.MetasoImageTaskResponse{Status: "failed", Error: failure})
+			return
+		}
+	}
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIImages, requestModel, parsed.ModerationBody()); decision != nil && !decision.AllowNextStage {
 		h.openAISecurityAuditError(c, decision)
 		return
@@ -115,12 +124,34 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(parsed.Stream, false)))
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
+	if h3Image {
+		routingModel = service.MetasoImageModel
+		parsed.Model = routingModel
+	}
 
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	requestPayloadHash := service.HashUsageRequestPayload(body)
+	if parsed.Multipart {
+		requestPayloadHash = service.HashUsageRequestPayload([]byte(parsed.StickySessionSeed()))
+	}
+	usageInput := func(account *service.Account, result *service.OpenAIForwardResult) *service.OpenAIRecordUsageInput {
+		upstreamModel := ""
+		if result != nil {
+			upstreamModel = result.UpstreamModel
+		}
+		return &service.OpenAIRecordUsageInput{
+			Result: result, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
+			InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: GetUpstreamEndpoint(c, account.Platform),
+			UserAgent: c.GetHeader("User-Agent"), IPAddress: ip.GetClientIP(c),
+			RequestPayloadHash: requestPayloadHash, APIKeyService: h.apiKeyService,
+			QuotaPlatform: service.QuotaPlatform(c.Request.Context(), apiKey), SessionID: service.ExtractClientSessionID(c),
+			ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, requestModel, upstreamModel),
+		}
+	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
@@ -133,6 +164,38 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		defer userReleaseFunc()
 	}
 
+	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
+	if h3Image {
+		sessionHash = service.MetasoImageSession(apiKey, c)
+		release, lockErr := h.gatewayService.LockMetasoImageSubmission(c.Request.Context(), sessionHash)
+		if lockErr != nil {
+			h.errorResponse(c, http.StatusServiceUnavailable, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。")
+			return
+		}
+		defer release()
+		account, result, recoverErr := h.gatewayService.RecoverMetasoImageSubmission(c, c.Request.Context(), apiKey, parsed, sessionHash, c.GetString(mediaQuotaReplayImageKey))
+		if recoverErr != nil {
+			var failure *service.MetasoImageFailure
+			if errors.As(recoverErr, &failure) {
+				h.errorResponse(c, failure.HTTPStatus, failure.Code, failure.Message)
+			} else {
+				h.errorResponse(c, http.StatusServiceUnavailable, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。")
+			}
+			return
+		}
+		if result != nil {
+			setOpsSelectedAccount(c, account.ID, account.Platform)
+			h.writeMetasoImageReceipt(c, usageInput(account, result), reqLog)
+			return
+		}
+		if _, replay := c.Get(mediaQuotaReplayImageKey); replay {
+			// The original request already owns this reservation. Only the
+			// stored receipt authorizes continuing with billing.
+			h.errorResponse(c, http.StatusConflict, "image_receipt_unavailable", "图片任务回执尚未确认，请稍后使用原请求编号重试。")
+			return
+		}
+	}
+
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("openai.images.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -143,8 +206,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		return
 	}
 
-	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
 	requestCtx := service.WithOpenAIImageGenerationIntent(c.Request.Context())
+	if h3Image {
+		value, _ := c.Get(mediaQuotaClaimKey)
+		if claim, ok := value.(service.MediaQuotaClaim); ok {
+			requestCtx = service.WithMetasoImageQuotaRequest(requestCtx, claim.RequestID)
+		}
+	}
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -158,14 +226,20 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	for {
 		reqLog.Debug("openai.images.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForImages(
-			requestCtx,
-			apiKey.GroupID,
-			sessionHash,
-			routingModel,
-			failedAccountIDs,
-			parsed.RequiredCapability,
-		)
+		var selection *service.AccountSelectionResult
+		var scheduleDecision service.OpenAIAccountScheduleDecision
+		if h3Image {
+			selection, scheduleDecision, err = h.gatewayService.SelectMetasoImageAccount(requestCtx, apiKey.GroupID, sessionHash, routingModel, platform)
+		} else {
+			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForImages(
+				requestCtx, apiKey.GroupID, sessionHash, routingModel, failedAccountIDs, parsed.RequiredCapability)
+		}
+		if h3Image && (err != nil || selection == nil || selection.Account == nil) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "failed", "error": gin.H{
+				"code": "image_account_unavailable", "message": "MiniMax H3 暂无可用账号，请稍后再试。",
+			}})
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.images.account_select_aborted_client_disconnected", zap.Error(err))
@@ -233,7 +307,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			}
 			return
 		}
-		if !parsed.Stream && !jsonKeepaliveStarted {
+		if !h3Image && !parsed.Stream && !jsonKeepaliveStarted {
 			stopJSONKeepalive = service.StartOpenAIImagesJSONKeepalive(c, h.openAIImagesJSONKeepaliveInterval())
 			jsonKeepaliveStarted = true
 		}
@@ -258,6 +332,20 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
 		if err != nil {
+			var h3Failure *service.MetasoImageFailure
+			if errors.As(err, &h3Failure) {
+				if h3Failure.Code == "image_receipt_unavailable" {
+					c.Set(mediaQuotaManagedImageKey, true)
+					if result != nil {
+						writePendingMetasoImageReceipt(c, result, h3Failure.Message)
+						return
+					}
+				} else {
+					c.Set(mediaQuotaRejectedImageKey, true)
+				}
+				c.JSON(h3Failure.HTTPStatus, service.MetasoImageTaskResponse{Status: "failed", Error: h3Failure})
+				return
+			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai.images.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
@@ -359,7 +447,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			}
 		}
 		if result != nil {
-			if taskID := strings.TrimSpace(result.ResponseID); taskID != "" {
+			if taskID := strings.TrimSpace(result.ResponseID); taskID != "" && !result.MetasoImageTask {
 				if err := h.gatewayService.BindOpenAIImageTaskAccount(requestCtx, apiKey.GroupID, taskID, subject.UserID, apiKey.ID, account.ID); err != nil {
 					reqLog.Error("openai.images.bind_task_account_failed",
 						zap.Int64("account_id", account.ID),
@@ -380,38 +468,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if result != nil {
 			c.Set("organization_media_image_count", result.ImageCount)
 		}
-		userAgent := c.GetHeader("User-Agent")
-		clientIP := ip.GetClientIP(c)
-		requestPayloadHash := service.HashUsageRequestPayload(body)
-		if parsed.Multipart {
-			requestPayloadHash = service.HashUsageRequestPayload([]byte(parsed.StickySessionSeed()))
+		input := usageInput(account, result)
+		if h3Image {
+			h.writeMetasoImageReceipt(c, input, reqLog)
+			return
 		}
-		inboundEndpoint := GetInboundEndpoint(c)
-		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-
-		upstreamModel := ""
-		if result != nil {
-			upstreamModel = result.UpstreamModel
-		}
-		sessionID := service.ExtractClientSessionID(c)
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
-			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:             result,
-				APIKey:             apiKey,
-				User:               apiKey.User,
-				Account:            account,
-				Subscription:       subscription,
-				InboundEndpoint:    inboundEndpoint,
-				UpstreamEndpoint:   upstreamEndpoint,
-				UserAgent:          userAgent,
-				IPAddress:          clientIP,
-				RequestPayloadHash: requestPayloadHash,
-				APIKeyService:      h.apiKeyService,
-				QuotaPlatform:      quotaPlatform,
-				SessionID:          sessionID,
-				ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, requestModel, upstreamModel),
-			}); err != nil {
+			if err := h.gatewayService.RecordUsage(ctx, input); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.images"),
 					zap.Int64("user_id", subject.UserID),
@@ -431,6 +494,27 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	}
 }
 
+func (h *OpenAIGatewayHandler) writeMetasoImageReceipt(c *gin.Context, input *service.OpenAIRecordUsageInput, reqLog *zap.Logger) {
+	c.Set(mediaQuotaManagedImageKey, true)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 20*time.Second)
+	defer cancel()
+	out, err := h.gatewayService.RecordMetasoImageUsage(ctx, input)
+	if err != nil {
+		reqLog.Error("h3_image.charge_failed", zap.String("task_id", input.Result.ResponseID), zap.Error(err))
+		writePendingMetasoImageReceipt(c, input.Result, "图片任务等待记账，请使用原请求编号重试。")
+		return
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func writePendingMetasoImageReceipt(c *gin.Context, result *service.OpenAIForwardResult, message string) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"id": result.ResponseID, "task_id": result.ResponseID,
+		"request_id": result.ImageRecoveryRequestID, "status": "pending_billing",
+		"error": gin.H{"type": "image_receipt_unavailable", "code": "image_receipt_unavailable", "message": message},
+	})
+}
+
 // ImageGenerationTask proxies an asynchronous image task lookup through the
 // same upstream account that accepted the creation request.
 func (h *OpenAIGatewayHandler) ImageGenerationTask(c *gin.Context) {
@@ -446,20 +530,38 @@ func (h *OpenAIGatewayHandler) ImageGenerationTask(c *gin.Context) {
 	}
 	taskID := strings.TrimSpace(c.Param("task_id"))
 	if taskID == "" {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "task_id is required")
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "请提供图片任务编号。")
 		return
 	}
 
+	setOpsEndpointContext(c, "/v1/images/generations/:task_id", int16(service.RequestTypeSync))
+	out, accountID, err := h.gatewayService.LookupMetasoImageTask(c.Request.Context(), apiKey.GroupID, taskID, subject.UserID, apiKey.ID)
+	if err != nil {
+		h.errorResponse(c, http.StatusServiceUnavailable, "image_status_unavailable", "图片任务暂时无法查询，请稍后重试。")
+		return
+	}
+	if out != nil {
+		c.Set(mediaQuotaManagedImageKey, true)
+		setOpsSelectedAccount(c, accountID, effectiveAPIKeyPlatform(c, apiKey))
+		c.JSON(http.StatusOK, out)
+		return
+	}
 	account, err := h.gatewayService.ResolveOpenAIImageTaskAccount(c.Request.Context(), apiKey.GroupID, taskID, subject.UserID, apiKey.ID)
 	if err != nil {
-		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Image task not found")
+		h.errorResponse(c, http.StatusNotFound, "not_found_error", "未找到该图片任务。")
 		return
 	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)
-	setOpsEndpointContext(c, "/v1/images/generations/:task_id", int16(service.RequestTypeSync))
+	if account.IsMetasoImageAccount() {
+		c.Set(mediaQuotaManagedImageKey, true)
+	}
 	body, err := h.gatewayService.ForwardOpenAIImageTask(c.Request.Context(), c, account, taskID)
 	if err != nil {
 		if !service.IsResponseCommitted(c) {
+			if account.IsMetasoImageAccount() {
+				h.errorResponse(c, http.StatusServiceUnavailable, "image_status_unavailable", "图片任务暂时无法查询，请稍后重试。")
+				return
+			}
 			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 		}
 		return
@@ -469,7 +571,7 @@ func (h *OpenAIGatewayHandler) ImageGenerationTask(c *gin.Context) {
 	// 图片走异步：上游返回任务 ID（pending）时网关就已全额扣费，而上游对失败任务不
 	// 计费——不退的话用户会为一张没生成出来的图付钱。退款金额来自提交时记录的实际
 	// 扣费额，取出即删，所以客户端反复轮询同一个失败任务也只会退一次。
-	if service.OpenAIImageTaskFailed(body) {
+	if !account.IsMetasoImageAccount() && service.OpenAIImageTaskFailed(body) {
 		if credits, refunded := h.gatewayService.RefundOpenAIImageTaskCharge(
 			c.Request.Context(), apiKey.GroupID, taskID, subject.UserID, apiKey.ID,
 		); refunded {
@@ -497,6 +599,25 @@ func (h *OpenAIGatewayHandler) ImageGenerationTask(c *gin.Context) {
 			)
 		}
 	}
+}
+
+func (h *OpenAIGatewayHandler) MetasoMediaBalance(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("account_id"), 10, 64)
+	if err != nil || id <= 0 {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "请输入有效的账号编号。")
+		return
+	}
+	balance, err := h.gatewayService.MetasoMediaBalance(c.Request.Context(), id)
+	if err != nil {
+		var failure *service.MetasoImageFailure
+		if errors.As(err, &failure) {
+			h.errorResponse(c, failure.HTTPStatus, failure.Code, failure.Message)
+		} else {
+			h.errorResponse(c, http.StatusServiceUnavailable, "balance_unavailable", "MiniMax H3 余额暂时无法查询。")
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": balance})
 }
 
 func (h *OpenAIGatewayHandler) openAIImagesJSONKeepaliveInterval() time.Duration {

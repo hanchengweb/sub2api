@@ -186,18 +186,6 @@ func TestH3BothUpstreamsRejectRefundsEveryReservationWithTheSameClearError(t *te
 			wantFirstAccountID: h3CompShareAccountID, wantSecondAccountID: h3MetasoAccountID,
 		},
 		{
-			name: "metaso http 402 then compshare space full", metasoPriority: 1, compSharePriority: 2,
-			create: func(host string, _ int) (int, string, error) {
-				if host == "metaso.cn" {
-					return 402, `{"type":"error","error":{"type":"insufficient_balance_error","message":"fixture"}}`, nil
-				}
-				return 200, h3SpaceFullBody, nil
-			},
-			wantPosts:  []string{h3MetasoPost, h3CompSharePost},
-			wantParked: []int64{h3MetasoAccountID, h3CompShareAccountID}, wantParkedReasons: []string{"grok payment required", "grok h3 storage full"},
-			wantFirstAccountID: h3MetasoAccountID, wantSecondAccountID: h3CompShareAccountID,
-		},
-		{
 			name: "compshare space full then metaso http 402", metasoPriority: 2, compSharePriority: 1,
 			create: func(host string, _ int) (int, string, error) {
 				if host == "cp.compshare.cn" {
@@ -242,7 +230,7 @@ func TestH3BothUpstreamsRejectRefundsEveryReservationWithTheSameClearError(t *te
 	}
 }
 
-// 分类：限流类换家但不下线账号；不在表里的码退款但不换家、不下线账号。
+// 限流和未知错误都停止提交并退款。凭据类错误可以换账号。
 func TestH3CompShareBusinessErrorClassesDriveFailoverAndParking(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -251,7 +239,7 @@ func TestH3CompShareBusinessErrorClassesDriveFailoverAndParking(t *testing.T) {
 		wantParkedAs  string // 空表示不下线
 		wantEventKind string
 	}{
-		{"rate limit fails over without parking", `{"RetCode":226604,"Message":"当前资源不足，请稍后再试","request_uuid":"rate-1"}`, true, "", "business_error_rate_limit"},
+		{"rate limit stops without parking", `{"RetCode":226604,"Message":"当前资源不足，请稍后再试","request_uuid":"rate-1"}`, false, "", "business_error_rate_limit"},
 		{"account state fails over and parks", `{"RetCode":226606,"Message":"账号未实名认证","request_uuid":"acct-1"}`, true, "grok h3 account restricted", "business_error_account_state"},
 		{"unknown code is refunded but does not fail over or park", `{"RetCode":299999,"Message":"something new","request_uuid":"new-1"}`, false, "", "business_error_unclassified"},
 	} {
@@ -274,7 +262,11 @@ func TestH3CompShareBusinessErrorClassesDriveFailoverAndParking(t *testing.T) {
 				require.Equal(t, []string{h3CompSharePost, h3MetasoPost}, f.upstream.hostPaths())
 				require.Len(t, receipts, 2)
 			} else {
-				require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+				want := http.StatusServiceUnavailable
+				if tc.wantEventKind == "business_error_rate_limit" {
+					want = http.StatusTooManyRequests
+				}
+				require.Equal(t, want, recorder.Code, recorder.Body.String())
 				require.Equal(t, []string{h3CompSharePost}, f.upstream.hostPaths(), "an unknown code must not send the same request to another vendor")
 				require.Len(t, receipts, 1)
 				requireNoVendorLeak(t, recorder.Body.String())
@@ -293,21 +285,21 @@ func TestH3CompShareBusinessErrorClassesDriveFailoverAndParking(t *testing.T) {
 }
 
 // 内容审核与参数类（Metaso 的 2xx 错误封装，折算成与 HTTP 状态完全相同的分类）：
-// 内容审核不换家，直接拒绝并整笔退回；限流换家且不下线；余额类换家并下线。
+// 内容审核、限流和余额类拒绝均整笔退回并停止提交。
 func TestH3MetasoBusinessEnvelopesFollowTheSameClassificationAsHTTPStatuses(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		body         string
-		wantStatus   int
-		wantCode     string
-		wantFailover bool
-		wantParked   bool
+		name       string
+		body       string
+		wantStatus int
+		wantCode   string
+		wantParked bool
 	}{
-		{"moderation 422", `{"type":"error","error":{"type":"unprocessable","code":1026,"message":"content rejected","http_code":"422"}}`, 422, "h3_content_rejected", false, false},
-		{"moderation base_resp 1026", `{"base_resp":{"status_code":1026,"status_msg":"sensitive"}}`, 422, "h3_content_rejected", false, false},
-		{"rate limit base_resp 1002", `{"base_resp":{"status_code":1002,"status_msg":"rate limit"}}`, 0, "", true, false},
-		{"balance base_resp 1008", `{"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}`, 0, "", true, true},
-		{"balance envelope 402", h3MetasoBalanceEnvelope, 0, "", true, true},
+		{"moderation 422", `{"type":"error","error":{"type":"unprocessable","code":1026,"message":"content rejected","http_code":"422"}}`, 422, "h3_content_rejected", false},
+		{"moderation base_resp 1026", `{"base_resp":{"status_code":1026,"status_msg":"sensitive"}}`, 422, "h3_content_rejected", false},
+		{"rate limit base_resp 1002", `{"base_resp":{"status_code":1002,"status_msg":"rate limit"}}`, 429, "h3_upstream_busy", false},
+		{"rate limit envelope without http_code", `{"type":"error","error":{"type":"rate_limit_error","message":"rate limit"}}`, 429, "h3_upstream_busy", false},
+		{"balance base_resp 1008", `{"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}`, 503, "h3_upstream_unavailable", true},
+		{"balance envelope 402", h3MetasoBalanceEnvelope, 503, "h3_upstream_unavailable", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newH3Fixture(t, 1, 2)
@@ -322,17 +314,11 @@ func TestH3MetasoBusinessEnvelopesFollowTheSameClassificationAsHTTPStatuses(t *t
 			recorder := f.post("job-envelope", h3TextBody)
 
 			receipts := f.receipts.receipts()
-			if tc.wantFailover {
-				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-				require.Equal(t, []string{h3MetasoPost, h3CompSharePost}, f.upstream.hostPaths())
-				f.requireRefundedInFull(t, receipts[0], "submission_failover")
-			} else {
-				require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
-				require.Equal(t, tc.wantCode, gjson.Get(recorder.Body.String(), "error.code").String())
-				require.Equal(t, []string{h3MetasoPost}, f.upstream.hostPaths(), "content and parameter rejections must not be sent to another vendor")
-				require.Len(t, receipts, 1)
-				f.requireRefundedInFull(t, receipts[0], "submission_rejected")
-			}
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			require.Equal(t, tc.wantCode, gjson.Get(recorder.Body.String(), "error.code").String())
+			require.Equal(t, []string{h3MetasoPost}, f.upstream.hostPaths())
+			require.Len(t, receipts, 1)
+			f.requireRefundedInFull(t, receipts[0], "submission_rejected")
 			if tc.wantParked {
 				require.Equal(t, []int64{h3MetasoAccountID}, f.accounts.setTempIDs)
 				require.Equal(t, []string{"grok payment required"}, f.accounts.setTempReasons)
@@ -504,14 +490,15 @@ func TestH3PaymentRequiredPauseBlocksNewOrdersButServesExistingTasks(t *testing.
 	receipts := f.receipts.receipts()
 	require.Equal(t, "task-metaso-cn", f.receipts.tasks[receipts[0].RequestID])
 
-	// 之后秘塔对新单返回 402，走真实的账号暂停路径；CompShare 接力。
+	// 402 结清当前请求并暂停账号的新单。旧单仍可查询。
 	f.upstream.create = func(host string, _ int) (int, string, error) {
 		if host == "metaso.cn" {
 			return 402, `{"type":"error","error":{"type":"insufficient_balance_error","message":"fixture"}}`, nil
 		}
 		return 200, `{"task_id":"task-cp-compshare-cn"}`, nil
 	}
-	require.Equal(t, http.StatusOK, f.post("job-b", h3TextBody).Code)
+	require.Equal(t, http.StatusServiceUnavailable, f.post("job-b", h3TextBody).Code)
+	require.Equal(t, []string{h3MetasoPost, h3MetasoPost}, f.upstream.hostPaths())
 	require.Equal(t, []int64{h3MetasoAccountID}, f.accounts.setTempIDs)
 	require.Equal(t, []string{"grok payment required"}, f.accounts.setTempReasons)
 	metasoPosts := countPosts(f.upstream.hostPaths(), h3MetasoPost)

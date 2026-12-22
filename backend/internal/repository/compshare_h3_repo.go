@@ -63,7 +63,7 @@ func (r *usageBillingRepository) GetCompShareH3(ctx context.Context, id string, 
 	var terminalStatus string
 	var createdAt time.Time
 	err := r.db.QueryRowContext(ctx, `SELECT h3_snapshot,COALESCE(task_id,''),dispatched_at IS NOT NULL,settled_at IS NOT NULL,COALESCE(settled_status,''),created_at
- FROM media_task_charges WHERE (request_id=$1 OR task_id=$1) AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL`, id, userID, keyID).Scan(&raw, &taskID, &dispatched, &settled, &terminalStatus, &createdAt)
+ FROM media_task_charges WHERE (request_id=$1 OR task_id=$1) AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image'`, id, userID, keyID).Scan(&raw, &taskID, &dispatched, &settled, &terminalStatus, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -95,7 +95,7 @@ func (r *usageBillingRepository) ClaimCompShareH3(ctx context.Context, id string
 	var raw []byte
 	var dispatched, settled bool
 	if err = tx.QueryRowContext(ctx, `SELECT h3_snapshot,dispatched_at IS NOT NULL,settled_at IS NOT NULL
- FROM media_task_charges WHERE request_id=$1 AND h3_snapshot IS NOT NULL FOR UPDATE`, id).Scan(&raw, &dispatched, &settled); err != nil {
+ FROM media_task_charges WHERE request_id=$1 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image' FOR UPDATE`, id).Scan(&raw, &dispatched, &settled); err != nil {
 		return false, err
 	}
 	if dispatched || settled {
@@ -138,7 +138,7 @@ func (r *usageBillingRepository) BindCompShareH3(ctx context.Context, id, taskID
 	var raw []byte
 	var boundTask string
 	if err = tx.QueryRowContext(ctx, `SELECT h3_snapshot,COALESCE(task_id,'') FROM media_task_charges
- WHERE request_id=$1 AND h3_snapshot IS NOT NULL FOR UPDATE`, id).Scan(&raw, &boundTask); err != nil {
+ WHERE request_id=$1 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image' FOR UPDATE`, id).Scan(&raw, &boundTask); err != nil {
 		return err
 	}
 	if boundTask != "" && boundTask != taskID {
@@ -170,7 +170,7 @@ func (r *usageBillingRepository) BindCompShareH3(ctx context.Context, id, taskID
 func lockCompShareH3RequestOwner(ctx context.Context, tx *sql.Tx, id string) (int64, error) {
 	var userID int64
 	err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=(
- SELECT user_id FROM media_task_charges WHERE request_id=$1 AND h3_snapshot IS NOT NULL)
+ SELECT user_id FROM media_task_charges WHERE request_id=$1 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image')
  AND deleted_at IS NULL FOR UPDATE`, id).Scan(&userID)
 	return userID, err
 }
@@ -238,7 +238,7 @@ func (r *usageBillingRepository) InspectCompShareH3(ctx context.Context, id stri
 	var taskID, settledStatus string
 	var settled bool
 	err := r.db.QueryRowContext(ctx, `SELECT h3_snapshot,COALESCE(task_id,''),settled_at IS NOT NULL,COALESCE(settled_status,'')
- FROM media_task_charges WHERE request_id=$1 AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL`, id, userID, keyID).Scan(&raw, &taskID, &settled, &settledStatus)
+ FROM media_task_charges WHERE request_id=$1 AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image'`, id, userID, keyID).Scan(&raw, &taskID, &settled, &settledStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &service.CompShareH3RefundView{}, nil
 	}
@@ -296,7 +296,7 @@ func (r *usageBillingRepository) settleCompShareH3(ctx context.Context, id strin
 	var settled bool
 	var createdAt, taskID, settledStatus string
 	err = tx.QueryRowContext(ctx, `SELECT h3_snapshot,settled_at IS NOT NULL,created_at::text,COALESCE(task_id,''),COALESCE(settled_status,'') FROM media_task_charges
- WHERE request_id=$1 AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL FOR UPDATE`, id, userID, keyID).Scan(&raw, &settled, &createdAt, &taskID, &settledStatus)
+ WHERE request_id=$1 AND user_id=$2 AND api_key_id=$3 AND h3_snapshot IS NOT NULL AND h3_snapshot->>'media_kind' IS DISTINCT FROM 'image' FOR UPDATE`, id, userID, keyID).Scan(&raw, &settled, &createdAt, &taskID, &settledStatus)
 	if err != nil {
 		return nil, err
 	}

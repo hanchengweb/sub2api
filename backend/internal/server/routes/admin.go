@@ -546,6 +546,7 @@ func registerH3LineRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	{
 		line.GET("", h.Admin.H3Line.Get)
 		line.PUT("", h.Admin.H3Line.Put)
+		line.GET("/balance/:account_id", h.OpenAIGateway.MetasoMediaBalance)
 	}
 }
 

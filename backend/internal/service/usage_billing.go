@@ -15,6 +15,7 @@ var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerpri
 // UsageBillingCommand describes one billable request that must be applied at most once.
 type UsageBillingCommand struct {
 	CompShareH3        *CompShareH3Snapshot
+	MetasoImageCharge  *MediaTaskChargeCommand
 	RequestID          string
 	APIKeyID           int64
 	RequestFingerprint string
@@ -203,12 +204,13 @@ type MediaTaskChargeTaken struct {
 // 网关在上游返回 200（任务 pending）时就已全额扣费，任务可能之后才失败，
 // 而上游对失败任务不计费。没有这条记录就无从知道该退多少。
 type MediaTaskChargeCommand struct {
-	TaskKey  string // hash(userID, apiKeyID, taskID)
-	TaskID   string // 上游原始 task_id；Webhook 只带它，不存就反查不到
-	UserID   int64
-	APIKeyID int64
-	GroupID  *int64
-	Credits  float64
+	QuotaRequestID string
+	TaskKey        string // hash(userID, apiKeyID, taskID)
+	TaskID         string // 上游原始 task_id；Webhook 只带它，不存就反查不到
+	UserID         int64
+	APIKeyID       int64
+	GroupID        *int64
+	Credits        float64
 	// RequestID 是回写 usage_logs 的关联键。退款发生在任务查询接口，那时只有
 	// 上游 task_id，而 usage_logs 不存 task_id——绑定时不记下来就再也对不上。
 	RequestID string
