@@ -2154,7 +2154,7 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 	if acquired {
 		return release, true
 	}
-	h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "Image generation concurrency limit exceeded, please retry later", streamStarted)
+	h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "图片生成请求过多，请稍后重试。", streamStarted)
 	return nil, false
 }
 

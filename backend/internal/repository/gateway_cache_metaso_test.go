@@ -95,3 +95,34 @@ func TestMetasoMediaPrunesOnlyAtomicallyMissingReceipt(t *testing.T) {
 	require.Equal(t, "image-1", recovered.TaskID)
 	require.True(t, recovered.BillingPending)
 }
+
+func TestMetasoImageTrackRepairsMissingQueueAndSubmission(t *testing.T) {
+	ctx := context.Background()
+	r := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = r.Close() })
+	store := &gatewayCache{rdb: r}
+	now := time.Now()
+	task := &service.MetasoMediaTask{Key: "image-receipt", SubmissionKey: "original-request", TaskID: "image-task",
+		Lease: service.MetasoMediaLease{UID: "fixture", ID: "original-slot"}, CreatedAt: now}
+	tracked, err := store.TrackMetasoMediaTask(ctx, task, now, time.Hour)
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.NoError(t, r.Del(ctx, metasoMediaDueKey, metasoMediaPrefix+"image_request:"+task.SubmissionKey).Err())
+	tracked, err = store.TrackMetasoMediaTask(ctx, task, now, time.Hour)
+	require.NoError(t, err)
+	require.False(t, tracked)
+	due, err := store.DueMetasoMediaTasks(ctx, now, 32)
+	require.NoError(t, err)
+	require.Equal(t, []string{task.Key}, due)
+	recovered, err := store.GetMetasoImageSubmission(ctx, task.SubmissionKey)
+	require.NoError(t, err)
+	require.Equal(t, task.TaskID, recovered.TaskID)
+	task.Settled = true
+	_, err = store.UpdateMetasoMediaTask(ctx, task, time.Time{}, time.Hour, "")
+	require.NoError(t, err)
+	_, err = store.TrackMetasoMediaTask(ctx, task, now, time.Hour)
+	require.NoError(t, err)
+	due, err = store.DueMetasoMediaTasks(ctx, now, 32)
+	require.NoError(t, err)
+	require.Empty(t, due)
+}

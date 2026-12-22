@@ -69,13 +69,25 @@ func (c *gatewayCache) ReleaseMetasoMediaLease(ctx context.Context, lease servic
 }
 
 var trackMetasoMediaTask = redis.NewScript(`
-	if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 0 end
+	local previous = redis.call('GET', KEYS[1])
+	if previous then
+		if ARGV[7] ~= '' then
+			local task = cjson.decode(previous)
+			if task.SubmissionKey == ARGV[7] and task.Lease.ID == ARGV[6] then
+				local ttl = redis.call('TTL', KEYS[1])
+				if ttl > 0 then redis.call('SET', KEYS[5], ARGV[4], 'EX', ttl) end
+				if not task.Settled then redis.call('ZADD', KEYS[2], 'NX', ARGV[3], ARGV[4]) end
+			end
+		end
+		return 0
+	end
 	if ARGV[7] ~= '' then
 		redis.call('SET', KEYS[5], ARGV[4], 'EX', ARGV[2])
 	end
 	redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
 	redis.call('ZADD', KEYS[3], 'XX', ARGV[5], ARGV[6])
 	redis.call('ZADD', KEYS[4], 'XX', ARGV[5], ARGV[6])
+	redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 	return 1
 `)
 

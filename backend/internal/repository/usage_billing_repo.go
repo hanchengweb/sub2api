@@ -43,8 +43,10 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	}()
 
 	if cmd.MetasoImageCharge != nil {
-		var userID int64
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, cmd.UserID).Scan(&userID); err != nil {
+		if err := lockMetasoImageUser(ctx, tx, cmd.UserID); err != nil {
+			return nil, err
+		}
+		if err := checkMetasoImageChargeOpen(ctx, tx, cmd.MetasoImageCharge); err != nil {
 			return nil, err
 		}
 	}

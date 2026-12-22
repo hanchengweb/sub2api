@@ -163,14 +163,12 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		sessionHash = service.MetasoImageSession(apiKey, c)
 		release, lockErr := h.gatewayService.LockMetasoImageSubmission(c.Request.Context(), sessionHash)
 		if lockErr != nil {
-			c.Set(mediaQuotaManagedImageKey, true)
 			h.errorResponse(c, http.StatusServiceUnavailable, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。")
 			return
 		}
 		defer release()
 		account, result, recoverErr := h.gatewayService.RecoverMetasoImageSubmission(c, c.Request.Context(), apiKey, parsed, sessionHash, c.GetString(mediaQuotaReplayImageKey))
 		if recoverErr != nil {
-			c.Set(mediaQuotaManagedImageKey, true)
 			var failure *service.MetasoImageFailure
 			if errors.As(recoverErr, &failure) {
 				h.errorResponse(c, failure.HTTPStatus, failure.Code, failure.Message)
@@ -187,7 +185,6 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if _, replay := c.Get(mediaQuotaReplayImageKey); replay {
 			// The original request already owns this reservation. Only the
 			// stored receipt authorizes continuing with billing.
-			c.Set(mediaQuotaManagedImageKey, true)
 			h.errorResponse(c, http.StatusConflict, "image_receipt_unavailable", "图片任务回执尚未确认，请稍后使用原请求编号重试。")
 			return
 		}
@@ -333,6 +330,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			if errors.As(err, &h3Failure) {
 				if h3Failure.Code == "image_receipt_unavailable" {
 					c.Set(mediaQuotaManagedImageKey, true)
+					if result != nil {
+						writePendingMetasoImageReceipt(c, result, h3Failure.Message)
+						return
+					}
 				} else {
 					c.Set(mediaQuotaRejectedImageKey, true)
 				}
@@ -494,14 +495,18 @@ func (h *OpenAIGatewayHandler) writeMetasoImageReceipt(c *gin.Context, input *se
 	out, err := h.gatewayService.RecordMetasoImageUsage(ctx, input)
 	if err != nil {
 		reqLog.Error("h3_image.charge_failed", zap.String("task_id", input.Result.ResponseID), zap.Error(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"id": input.Result.ResponseID, "task_id": input.Result.ResponseID,
-			"request_id": input.Result.ImageRecoveryRequestID, "status": "pending_billing",
-			"error": gin.H{"type": "image_receipt_unavailable", "code": "image_receipt_unavailable", "message": "图片任务等待记账，请使用原请求编号重试。"},
-		})
+		writePendingMetasoImageReceipt(c, input.Result, "图片任务等待记账，请使用原请求编号重试。")
 		return
 	}
 	c.JSON(http.StatusOK, out)
+}
+
+func writePendingMetasoImageReceipt(c *gin.Context, result *service.OpenAIForwardResult, message string) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"id": result.ResponseID, "task_id": result.ResponseID,
+		"request_id": result.ImageRecoveryRequestID, "status": "pending_billing",
+		"error": gin.H{"type": "image_receipt_unavailable", "code": "image_receipt_unavailable", "message": message},
+	})
 }
 
 // ImageGenerationTask proxies an asynchronous image task lookup through the

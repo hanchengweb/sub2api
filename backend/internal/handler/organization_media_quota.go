@@ -260,6 +260,7 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 			if reservation != nil && reservation.Replay {
 				if h3Image && (reservation.TaskID != "" || reservation.Status == "reserved" || reservation.Status == "submitted") {
 					c.Set(mediaQuotaReplayImageKey, reservation.TaskID)
+					c.Set(mediaQuotaManagedImageKey, true)
 				} else if reservation.TaskID != "" {
 					c.AbortWithStatusJSON(202, gin.H{"id": reservation.TaskID, "object": "generation.task", "status": reservation.Status, "quota_replay": true})
 					return

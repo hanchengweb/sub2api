@@ -3,14 +3,18 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -168,4 +172,71 @@ func TestMetasoImageRecoversPendingChargeWithoutSubmittingAgain(t *testing.T) {
 	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/image_generation",
 		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123",
 		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123"}, f.upstream.hostPaths())
+}
+
+func TestMetasoImageReplayEarlyErrorsPreserveOriginalReservation(t *testing.T) {
+	f, quota := newMetasoImageHandlerFixture(t)
+	f.upstream.create = func(string, int) (int, string, error) { return 200, `{"task_id":"image-123"}`, nil }
+	f.upstream.status = func(_, _ string) (int, string) {
+		return 200, `{"task":{"id":"image-123","status":"succeeded","content":{"url":"https://files.metaso.cn/file?expires=1&signature=x"}}}`
+	}
+	f.receipts.imageApplyErr = errors.New("fixture billing unavailable")
+	rec := postMetasoImage(f)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	quota.replay = &service.MediaQuotaReservation{TaskID: "image-123", Status: "submitted", Replay: true}
+
+	f.apiKey.Group.AllowImageGeneration = false
+	rec = postMetasoImage(f)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	f.apiKey.Group.AllowImageGeneration = true
+
+	f.cfg.Gateway.ImageConcurrency = config.ImageConcurrencyConfig{Enabled: true, MaxConcurrentRequests: 1,
+		OverflowMode: config.ImageConcurrencyOverflowModeReject}
+	release, ok := f.handler.imageLimiter.TryAcquire(true, 1)
+	require.True(t, ok)
+	rec = postMetasoImage(f)
+	release()
+	require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "图片生成请求过多，请稍后重试。")
+	require.Empty(t, quota.settlements)
+
+	f.receipts.imageApplyErr = nil
+	rec = postMetasoImage(f)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	lookup := httptest.NewRecorder()
+	f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+	require.Equal(t, "completed", gjson.Get(lookup.Body.String(), "status").String())
+	require.Equal(t, []int64{1}, quota.settlements)
+	require.Len(t, f.upstream.snapshot(), 2)
+}
+
+func TestMetasoImagePreDispatchReceiptErrorsReleaseOnlyFreshReservation(t *testing.T) {
+	for _, fault := range []string{"lock", "read"} {
+		for _, replay := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/replay=%t", fault, replay), func(t *testing.T) {
+				f, quota := newMetasoImageHandlerFixture(t)
+				if replay {
+					quota.replay = &service.MediaQuotaReservation{Status: "reserved", Replay: true}
+				}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+				c.Request.Header.Set("X-Client-Request-ID", "media-fixture-request")
+				session := service.MetasoImageSession(f.apiKey, c)
+				switch fault {
+				case "lock":
+					require.NoError(t, f.redis.Set(context.Background(), "h3_media:lock:image-submit:"+session, "held", time.Minute).Err())
+				case "read":
+					require.NoError(t, f.redis.Set(context.Background(), "h3_media:image_request:"+session, "missing-task-key", time.Minute).Err())
+				}
+				rec := postMetasoImage(f)
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+				require.Empty(t, f.upstream.snapshot())
+				if replay {
+					require.Empty(t, quota.settlements)
+				} else {
+					require.Equal(t, []int64{0}, quota.settlements)
+				}
+			})
+		}
+	}
 }

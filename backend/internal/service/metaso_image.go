@@ -209,10 +209,19 @@ func (s *OpenAIGatewayService) RecoverMetasoImageSubmission(c *gin.Context, ctx 
 		return nil, nil, errors.New("H3 image receipt store unavailable")
 	}
 	task, err := store.GetMetasoImageSubmission(ctx, session)
-	if err == nil && task == nil && taskHint != "" {
-		task, err = store.GetMetasoMediaTask(ctx, OpenAIImageTaskSessionHash(taskHint, key.UserID, key.ID))
-		if err == nil && task == nil {
-			err = errors.New("H3 image receipt unavailable")
+	taskKey := OpenAIImageTaskSessionHash(taskHint, key.UserID, key.ID)
+	if err == nil && task == nil && taskKey != "" {
+		task, err = store.GetMetasoMediaTask(ctx, taskKey)
+	}
+	fromDatabase := false
+	if repo := s.metasoImageReceipts(); repo != nil && task == nil {
+		durable, durableErr := repo.GetMetasoImageReceipt(ctx, taskKey, session)
+		if durableErr != nil {
+			return nil, nil, durableErr
+		}
+		if durable != nil {
+			task, err = durable, nil
+			fromDatabase = true
 		}
 	}
 	if err != nil || task == nil {
@@ -221,6 +230,11 @@ func (s *OpenAIGatewayService) RecoverMetasoImageSubmission(c *gin.Context, ctx 
 	if task.Video || task.UserID != key.UserID || task.APIKeyID != key.ID || task.GroupID != derefGroupID(key.GroupID) ||
 		(task.PayloadHash != "" && task.PayloadHash != HashUsageRequestPayload(parsed.metasoBody)) || (taskHint != "" && taskHint != task.TaskID) {
 		return nil, nil, metasoImageFailure(http.StatusConflict, nil)
+	}
+	if fromDatabase {
+		if err := s.syncMetasoImageReceipt(ctx, task); err != nil {
+			return nil, nil, err
+		}
 	}
 	account, err := s.accountRepo.GetByID(ctx, task.AccountID)
 	if err != nil || account == nil {
@@ -478,11 +492,31 @@ func (s *OpenAIGatewayService) forwardMetasoImage(ctx context.Context, c *gin.Co
 		SubmissionKey:  metasoImageSession(key, recoveryID), RequestID: idempotencyID,
 		PayloadHash: HashUsageRequestPayload(translated), ImageTier: tier, BillingPending: true,
 	}
-	// Queue the receipt before replying so a disconnected client cannot strand the slot.
-	if err := s.trackMetasoMedia(ctx, &task); err != nil {
-		return nil, &MetasoImageFailure{503, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。"}
-	}
-	return &OpenAIForwardResult{RequestID: idempotencyID, ResponseID: taskID, Model: MetasoImageModel,
+	// Persist acceptance before pushing it to Redis. A missing Redis write can
+	// be recovered by the original request or the database reconciliation scan.
+	result := &OpenAIForwardResult{RequestID: idempotencyID, ResponseID: taskID, Model: MetasoImageModel,
 		UpstreamModel: MetasoImageModel, ImageCount: 1, ImageSize: tier, Duration: time.Since(start), MetasoImageTask: true,
-		ImageRecoveryRequestID: recoveryID}, nil
+		ImageRecoveryRequestID: recoveryID}
+	if err := s.registerMetasoImageReceipt(ctx, &task); err != nil {
+		return result, &MetasoImageFailure{503, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。"}
+	}
+	return result, nil
+}
+
+func (s *OpenAIGatewayService) registerMetasoImageReceipt(ctx context.Context, task *MetasoMediaTask) error {
+	repo := s.metasoImageReceipts()
+	if repo == nil {
+		return s.trackMetasoMedia(ctx, task)
+	}
+	stored, err := repo.SaveMetasoImageReceipt(ctx, task, metasoMediaRetention)
+	if err != nil {
+		// Preserve the running task in Redis during a database outage as well.
+		// Its next poll or billing retry can backfill the durable receipt.
+		_ = s.trackMetasoMedia(ctx, task)
+		return err
+	}
+	if stored.Lease != task.Lease {
+		s.releaseMetasoMedia(ctx, task.Lease)
+	}
+	return s.syncMetasoImageReceipt(ctx, stored)
 }

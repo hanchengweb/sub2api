@@ -252,6 +252,7 @@ type h3Fixture struct {
 	receipts *h3ReceiptRepo
 	accounts *grokCredentialHandlerRepo
 	cleanup  func()
+	redis    *redis.Client
 	// cfg 与网关共用同一份配置，测试可以在发请求前调整（例如压低上游响应体上限）。
 	cfg *config.Config
 	// 证据：每个请求结束时写进运维错误记录的上游事件，以及结构化日志（slog 与 zap）的全部输出。
@@ -376,7 +377,7 @@ func newH3FixtureWithSettings(t *testing.T, metasoPriority, compSharePriority in
 	router.POST("/openai/v1/videos/generations", h.GrokVideoGeneration)
 	router.GET("/openai/v1/videos/:request_id", h.GrokVideoStatus)
 	router.GET("/openai/v1/videos/:request_id/content", h.GrokVideoContent)
-	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, evidence: evidence, cfg: cfg, apiKey: apiKey, handler: h, gateway: gateway, settings: settings, cleanup: func() {
+	return &h3Fixture{router: router, upstream: upstream, receipts: receipts, accounts: accounts, evidence: evidence, cfg: cfg, apiKey: apiKey, handler: h, gateway: gateway, settings: settings, redis: redisClient, cleanup: func() {
 		slog.SetDefault(previousSlog)
 		billingCache.Stop()
 	}}

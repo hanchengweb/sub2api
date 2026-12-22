@@ -29,8 +29,14 @@ type metasoImageChargeSnapshot struct {
 }
 
 func (r *usageBillingRepository) MetasoImageBillingApplied(ctx context.Context, requestID string, apiKeyID int64) (bool, error) {
+	return metasoImageBillingApplied(ctx, r.db, requestID, apiKeyID)
+}
+
+func metasoImageBillingApplied(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, requestID string, apiKeyID int64) (bool, error) {
 	var applied bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM usage_billing_dedup WHERE request_id=$1 AND api_key_id=$2
 		UNION ALL
 		SELECT 1 FROM usage_billing_dedup_archive WHERE request_id=$1 AND api_key_id=$2
@@ -88,6 +94,101 @@ func bindMetasoImageCharge(ctx context.Context, tx *sql.Tx, billing *service.Usa
 	return err
 }
 
+func metasoImageReceiptInTx(ctx context.Context, tx *sql.Tx, key string) (*service.MetasoMediaTask, error) {
+	return scanMetasoImageReceipt(tx.QueryRowContext(ctx, `
+		SELECT response_body FROM idempotency_records WHERE scope=$1 AND idempotency_key_hash=$2 FOR UPDATE`, h3ImageTaskScope, key))
+}
+
+func lockMetasoImageUser(ctx context.Context, tx *sql.Tx, userID int64) error {
+	var owner int64
+	return tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, userID).Scan(&owner)
+}
+
+func metasoImageChargeState(ctx context.Context, tx *sql.Tx, taskKey string) (status, quotaRequestID string, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT CASE WHEN refunded_at IS NOT NULL THEN 'failed' ELSE COALESCE(settled_status,'') END,
+			COALESCE(h3_snapshot->>'quota_request_id','')
+		FROM media_task_charges WHERE task_key=$1 AND h3_snapshot->>'media_kind'='image'`, taskKey).Scan(&status, &quotaRequestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
+func checkMetasoImageChargeOpen(ctx context.Context, tx *sql.Tx, charge *service.MediaTaskChargeCommand) error {
+	receipt, err := metasoImageReceiptInTx(ctx, tx, service.OpenAIImageTaskSessionHash(charge.TaskID, charge.UserID, charge.APIKeyID))
+	if err != nil {
+		return err
+	}
+	if receipt != nil && (receipt.Completed != nil || receipt.Failed != nil) {
+		return service.ErrMediaQuotaConflict
+	}
+	status, _, err := metasoImageChargeState(ctx, tx, charge.TaskKey)
+	if err != nil {
+		return err
+	}
+	if status != "" {
+		return service.ErrMediaQuotaConflict
+	}
+	return nil
+}
+
+func (r *usageBillingRepository) CompleteMetasoImage(ctx context.Context, task *service.MetasoMediaTask, out service.MetasoImageTaskResponse, ttl time.Duration) (*service.MetasoMediaTask, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockMetasoImageUser(ctx, tx, task.UserID); err != nil {
+		return nil, err
+	}
+	stored, err := saveMetasoImageReceipt(ctx, tx, task, ttl)
+	if err != nil {
+		return nil, err
+	}
+	if stored.Completed != nil {
+		return stored, tx.Commit()
+	}
+	taskKey := service.OpenAIImageTaskChargeHash(task.TaskID, task.UserID, task.APIKeyID)
+	state, quotaID, err := metasoImageChargeState(ctx, tx, taskKey)
+	if err != nil {
+		return nil, err
+	}
+	if quotaID == "" {
+		quotaID = stored.QuotaRequestID
+	}
+	quotaState, err := metasoImageQuotaStatus(ctx, tx, stored, quotaID)
+	if err != nil {
+		return nil, err
+	}
+	if stored.Failed != nil || state == "failed" ||
+		(quotaID != "" && quotaState != "reserved" && quotaState != "submitted" && quotaState != "completed") {
+		return nil, service.ErrMediaQuotaConflict
+	}
+	paid, err := metasoImageBillingApplied(ctx, tx, stored.RequestID, stored.APIKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if !paid {
+		return nil, service.ErrMediaQuotaConflict
+	}
+	if quotaID != "" {
+		if err := settleOrganizationMediaQuota(ctx, tx, stored.UserID, quotaID, stored.TaskID, 1, "provider_output"); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE media_task_charges SET settled_status='succeeded',settled_at=COALESCE(settled_at,NOW())
+		WHERE task_key=$1 AND h3_snapshot->>'media_kind'='image'`, taskKey); err != nil {
+		return nil, err
+	}
+	stored.Completed, stored.Settled, stored.BillingPending = &out, true, false
+	if err := writeMetasoImageOutcome(ctx, tx, stored, h3ImageSyncPending); err != nil {
+		return nil, err
+	}
+	return stored, tx.Commit()
+}
+
 func (r *usageBillingRepository) RefundMetasoImageCharge(ctx context.Context, task *service.MetasoMediaTask) (bool, error) {
 	taskKey := service.OpenAIImageTaskChargeHash(task.TaskID, task.UserID, task.APIKeyID)
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -95,23 +196,48 @@ func (r *usageBillingRepository) RefundMetasoImageCharge(ctx context.Context, ta
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var userID int64
 	// The user lock also serializes the organization quantity ledger. Acquire
 	// it before the receipt/payment rows, in the same order as image billing.
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, task.UserID).Scan(&userID); err != nil {
+	userID := task.UserID
+	if err := lockMetasoImageUser(ctx, tx, userID); err != nil {
 		return false, err
+	}
+	stored, err := metasoImageReceiptInTx(ctx, tx, task.Key)
+	if err != nil {
+		return false, err
+	}
+	state, quotaRequestID, err := metasoImageChargeState(ctx, tx, taskKey)
+	if err != nil {
+		return false, err
+	}
+	if quotaRequestID == "" {
+		quotaRequestID = task.QuotaRequestID
+	}
+	quotaState, err := metasoImageQuotaStatus(ctx, tx, task, quotaRequestID)
+	if err != nil {
+		return false, err
+	}
+	if state == "succeeded" || quotaState == "completed" || (stored != nil && stored.Completed != nil) {
+		return false, service.ErrMetasoImageAlreadyCompleted
+	}
+	if stored != nil && stored.Failed == nil && task.Failed != nil {
+		stored.Failed, stored.Settled = task.Failed, task.Settled
+		stored.RefundPending, stored.BillingPending = false, false
+		if err := writeMetasoImageOutcome(ctx, tx, stored, "succeeded"); err != nil {
+			return false, err
+		}
 	}
 	var receipt service.MediaTaskChargeTaken
 	var raw []byte
 	var chargedAt time.Time
 	err = tx.QueryRowContext(ctx, `
-		UPDATE media_task_charges SET refunded_at=NOW(),refunded_credits=COALESCE((h3_snapshot->>'money')::numeric,credits)
+		UPDATE media_task_charges SET settled_status='failed',settled_at=NOW(),refunded_at=NOW(),refunded_credits=COALESCE((h3_snapshot->>'money')::numeric,credits)
 		WHERE task_key=$1 AND user_id=$2 AND api_key_id=$3 AND refunded_at IS NULL AND h3_snapshot->>'media_kind'='image'
 		RETURNING user_id,api_key_id,refunded_credits,request_id,h3_snapshot,created_at`, taskKey, userID, task.APIKeyID).
 		Scan(&receipt.UserID, &receipt.APIKeyID, &receipt.Credits, &receipt.RequestID, &raw, &chargedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		if task.QuotaRequestID != "" {
-			if err := settleOrganizationMediaQuota(ctx, tx, userID, task.QuotaRequestID, task.TaskID, 0, "provider_failure"); err != nil {
+		if quotaRequestID != "" {
+			if err := settleOrganizationMediaQuota(ctx, tx, userID, quotaRequestID, task.TaskID, 0, "provider_failure"); err != nil {
 				return false, err
 			}
 		}
@@ -131,10 +257,6 @@ func (r *usageBillingRepository) RefundMetasoImageCharge(ctx context.Context, ta
 	}
 	if err := refundMetasoImageLimits(ctx, tx, receipt.APIKeyID, snapshot); err != nil {
 		return false, err
-	}
-	quotaRequestID := snapshot.QuotaRequestID
-	if quotaRequestID == "" {
-		quotaRequestID = task.QuotaRequestID
 	}
 	if quotaRequestID != "" {
 		if err := settleOrganizationMediaQuota(ctx, tx, userID, quotaRequestID, task.TaskID, 0, "provider_failure"); err != nil {

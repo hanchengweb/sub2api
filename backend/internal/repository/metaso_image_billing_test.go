@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -42,7 +44,7 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 				CREATE UNIQUE INDEX ON scheduler_outbox(dedup_key) WHERE dedup_key IS NOT NULL;
 			`)
 			require.NoError(t, err)
-			for _, migration := range []string{"191_media_task_charges.sql", "192_toapis_task_webhook.sql", "195_usage_logs_refund.sql", "251_compshare_h3_settlement.sql"} {
+			for _, migration := range []string{"057_add_idempotency_records.sql", "191_media_task_charges.sql", "192_toapis_task_webhook.sql", "195_usage_logs_refund.sql", "251_compshare_h3_settlement.sql"} {
 				body, err := os.ReadFile("../../migrations/" + migration)
 				require.NoError(t, err)
 				_, err = db.Exec(string(body))
@@ -139,4 +141,109 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 			require.Equal(t, []float64{5, 10, 3}, []float64{total, daily, weekly})
 		})
 	}
+}
+
+func TestMetasoImagePostgresReceiptAndCompletion(t *testing.T) {
+	ctx := context.Background()
+	db, quota := mediaQuotaTestDB(t)
+	_, err := db.Exec(`
+		DROP TABLE media_task_charges;
+		ALTER TABLE users ADD COLUMN balance NUMERIC DEFAULT 100, ADD COLUMN updated_at TIMESTAMPTZ;
+		CREATE TABLE usage_logs(request_id TEXT,api_key_id BIGINT);
+		CREATE TABLE usage_billing_dedup(id BIGSERIAL PRIMARY KEY,request_id TEXT,api_key_id BIGINT,request_fingerprint TEXT,UNIQUE(request_id,api_key_id));
+		CREATE TABLE usage_billing_dedup_archive(request_id TEXT,api_key_id BIGINT,request_fingerprint TEXT);
+	`)
+	require.NoError(t, err)
+	for _, migration := range []string{"057_add_idempotency_records.sql", "191_media_task_charges.sql", "195_usage_logs_refund.sql", "251_compshare_h3_settlement.sql"} {
+		body, err := os.ReadFile("../../migrations/" + migration)
+		require.NoError(t, err)
+		_, err = db.Exec(string(body))
+		require.NoError(t, err)
+	}
+	_, err = quota.Grant(ctx, 1, mediaGrant("image-completion", 1, 0))
+	require.NoError(t, err)
+	claim := mediaClaim("original-request", "image", 1)
+	claim.Model = service.MetasoImageModel
+	_, err = quota.Reserve(ctx, claim)
+	require.NoError(t, err)
+	task := &service.MetasoMediaTask{
+		Key: service.OpenAIImageTaskSessionHash("task-1", 1, 7), TaskID: "task-1", UserID: 1, APIKeyID: 7,
+		QuotaRequestID: claim.RequestID, RequestID: "provider-request-1", SubmissionKey: "fixture-submission",
+		PayloadHash: "fixture-payload", CreatedAt: time.Now().UTC(), BillingPending: true,
+	}
+	repo := &usageBillingRepository{db: db}
+	const ttl = 7 * 24 * time.Hour
+	saved, err := repo.SaveMetasoImageReceipt(ctx, task, ttl)
+	require.NoError(t, err)
+	require.Equal(t, task, saved)
+	// A separate repository instance can recover both indexes and the unpushed
+	// work from PostgreSQL alone.
+	repo = &usageBillingRepository{db: db}
+	found, err := repo.GetMetasoImageReceipt(ctx, "", task.SubmissionKey)
+	require.NoError(t, err)
+	require.Equal(t, saved, found)
+	pending, err := repo.PendingMetasoImageReceipts(ctx, 32)
+	require.NoError(t, err)
+	require.Equal(t, []*service.MetasoMediaTask{saved}, pending)
+	require.NoError(t, quota.Bind(ctx, claim.UserID, claim.RequestID, task.TaskID))
+	require.NoError(t, quota.Settle(ctx, claim.UserID, claim.RequestID, task.TaskID, 0, "submission_rejected"))
+	reservation, err := quota.Reserve(ctx, claim)
+	require.NoError(t, err)
+	require.Equal(t, "submitted", reservation.Status)
+
+	out := service.MetasoImageTaskResponse{ID: task.TaskID, TaskID: task.TaskID, Status: "completed"}
+	_, err = repo.CompleteMetasoImage(ctx, task, out, ttl)
+	require.ErrorIs(t, err, service.ErrMediaQuotaConflict)
+	key := service.OpenAIImageTaskChargeHash(task.TaskID, task.UserID, task.APIKeyID)
+	cmd := &service.UsageBillingCommand{RequestID: task.RequestID, UserID: task.UserID, APIKeyID: task.APIKeyID, BalanceCost: 2.5,
+		MetasoImageCharge: &service.MediaTaskChargeCommand{TaskKey: key, TaskID: task.TaskID, UserID: task.UserID, APIKeyID: task.APIKeyID,
+			Credits: 2.5, RequestID: task.RequestID, QuotaRequestID: task.QuotaRequestID}}
+	applied, err := repo.Apply(ctx, cmd)
+	require.NoError(t, err)
+	require.True(t, applied.Applied)
+	_, err = db.Exec(`ALTER TABLE idempotency_records ADD CONSTRAINT fixture_no_completion CHECK (response_body NOT LIKE '%"Completed"%')`)
+	require.NoError(t, err)
+	_, err = repo.CompleteMetasoImage(ctx, task, out, ttl)
+	require.Error(t, err)
+	summary, err := quota.Summary(ctx, 1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, summary.Images.Reserved)
+	require.Zero(t, summary.Images.Consumed)
+	_, err = db.Exec(`ALTER TABLE idempotency_records DROP CONSTRAINT fixture_no_completion`)
+	require.NoError(t, err)
+
+	completed, err := repo.CompleteMetasoImage(ctx, task, out, ttl)
+	require.NoError(t, err)
+	require.Equal(t, &out, completed.Completed)
+	// An older enqueue acknowledgement cannot clear the completion cleanup.
+	require.NoError(t, repo.MarkMetasoImageReceiptSynced(ctx, saved))
+	pending, err = repo.PendingMetasoImageReceipts(ctx, 32)
+	require.NoError(t, err)
+	require.Equal(t, []*service.MetasoMediaTask{completed}, pending)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			refunded, err := repo.RefundMetasoImageCharge(ctx, task)
+			if refunded || !errors.Is(err, service.ErrMetasoImageAlreadyCompleted) {
+				t.Errorf("conflicting refund returned %v, %v", refunded, err)
+			}
+		})
+	}
+	wg.Wait()
+	var balance float64
+	var status string
+	var refunded bool
+	require.NoError(t, db.QueryRow(`SELECT balance FROM users WHERE id=1`).Scan(&balance))
+	require.NoError(t, db.QueryRow(`SELECT settled_status,refunded_at IS NOT NULL FROM media_task_charges WHERE task_key=$1`, key).Scan(&status, &refunded))
+	require.Equal(t, 97.5, balance)
+	require.Equal(t, "succeeded", status)
+	require.False(t, refunded)
+	summary, err = quota.Summary(ctx, 1, 1)
+	require.NoError(t, err)
+	require.Zero(t, summary.Images.Reserved)
+	require.EqualValues(t, 1, summary.Images.Consumed)
+	require.NoError(t, repo.MarkMetasoImageReceiptSynced(ctx, completed))
+	pending, err = repo.PendingMetasoImageReceipts(ctx, 32)
+	require.NoError(t, err)
+	require.Empty(t, pending)
 }

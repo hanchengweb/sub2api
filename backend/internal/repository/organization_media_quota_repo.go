@@ -273,6 +273,10 @@ func settleOrganizationMediaQuota(ctx context.Context, tx *sql.Tx, userID int64,
 	if v.Status == "completed" || v.Status == "failed" {
 		return nil
 	}
+	if v.Kind == "image" && service.IsMetasoImageModel(v.Model) && v.TaskID != "" && measurement == "submission_rejected" {
+		// A request-level error does not settle an already accepted H3 task.
+		return nil
+	}
 	if actual == -1 {
 		if v.Kind != "video" {
 			return service.ErrMediaQuotaConflict
@@ -326,6 +330,25 @@ func settleOrganizationMediaQuota(ctx context.Context, tx *sql.Tx, userID int64,
 		return err
 	}
 	return nil
+}
+
+// The image charge and quantity ledger share the organization user lock.
+func metasoImageQuotaStatus(ctx context.Context, tx *sql.Tx, task *service.MetasoMediaTask, requestID string) (string, error) {
+	if requestID == "" {
+		return "", nil
+	}
+	var status, kind, boundTask string
+	var keyID int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT status,kind,api_key_id,COALESCE(task_id,'') FROM organization_media_reservations
+		WHERE user_id=$1 AND request_id=$2`, task.UserID, requestID).Scan(&status, &kind, &keyID, &boundTask)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err == nil && (kind != "image" || keyID != task.APIKeyID || (boundTask != "" && boundTask != task.TaskID)) {
+		return "", service.ErrMediaQuotaConflict
+	}
+	return status, err
 }
 
 func (r *organizationMediaQuotaRepository) Expiries(ctx context.Context, issuer, environment string) ([]service.MediaQuotaExpiry, error) {

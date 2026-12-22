@@ -331,7 +331,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					h.errorResponse(c, http.StatusNotFound, "not_found_error", "未找到该视频任务。")
 				} else {
 					c.Header("Retry-After", "15")
-					h.errorResponse(c, http.StatusServiceUnavailable, "video_status_temporarily_unavailable", "Video status is temporarily unavailable; continue querying the original task")
+					h.errorResponse(c, http.StatusServiceUnavailable, "video_status_temporarily_unavailable", "暂时无法查询视频状态，请稍后使用原任务编号查询。")
 				}
 				return
 			}
@@ -613,7 +613,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				}
 				if endpoint.IsVideoLookupRequest() && failoverErr.StatusCode >= 500 {
 					c.Header("Retry-After", "15")
-					h.errorResponse(c, http.StatusServiceUnavailable, "video_status_temporarily_unavailable", "Video status is temporarily unavailable; continue querying the original task")
+					h.errorResponse(c, http.StatusServiceUnavailable, "video_status_temporarily_unavailable", "暂时无法查询视频状态，请稍后使用原任务编号查询。")
 					return
 				}
 				if !failoverErr.ShouldRetryNextAccount() {
