@@ -27,6 +27,7 @@ import (
 const (
 	mediaQuotaRejectedImageKey = "organization_media_h3_image_rejected"
 	mediaQuotaManagedImageKey  = "organization_media_h3_image_managed"
+	mediaQuotaReplayImageKey   = "organization_media_h3_image_replay"
 )
 
 const mediaQuotaClaimKey = "organization_media_quota_claim"
@@ -257,16 +258,15 @@ func (h *OpenAIGatewayHandler) OrganizationMediaQuotaMiddleware() gin.HandlerFun
 				return
 			}
 			if reservation != nil && reservation.Replay {
-				if reservation.TaskID != "" {
-					if h3Image {
-						c.AbortWithStatusJSON(202, gin.H{"id": reservation.TaskID, "task_id": reservation.TaskID, "status": reservation.Status})
-						return
-					}
+				if h3Image && (reservation.TaskID != "" || reservation.Status == "reserved" || reservation.Status == "submitted") {
+					c.Set(mediaQuotaReplayImageKey, reservation.TaskID)
+				} else if reservation.TaskID != "" {
 					c.AbortWithStatusJSON(202, gin.H{"id": reservation.TaskID, "object": "generation.task", "status": reservation.Status, "quota_replay": true})
 					return
+				} else {
+					mediaQuotaError(c, service.ErrMediaQuotaConflict)
+					return
 				}
-				mediaQuotaError(c, service.ErrMediaQuotaConflict)
-				return
 			}
 			c.Set(mediaQuotaClaimKey, claim)
 		}

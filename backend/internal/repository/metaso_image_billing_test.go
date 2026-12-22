@@ -31,6 +31,15 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 				CREATE TABLE usage_billing_dedup(
 					id BIGSERIAL PRIMARY KEY, request_id TEXT, api_key_id BIGINT, request_fingerprint TEXT, UNIQUE(request_id,api_key_id));
 				CREATE TABLE usage_billing_dedup_archive(request_id TEXT, api_key_id BIGINT, request_fingerprint TEXT);
+				CREATE TABLE api_keys(id BIGINT PRIMARY KEY, quota NUMERIC, quota_used NUMERIC, status TEXT, deleted_at TIMESTAMPTZ,
+					updated_at TIMESTAMPTZ, usage_5h NUMERIC, usage_1d NUMERIC, usage_7d NUMERIC,
+					window_5h_start TIMESTAMPTZ, window_1d_start TIMESTAMPTZ, window_7d_start TIMESTAMPTZ);
+				INSERT INTO api_keys VALUES (7,2,1,'active',NULL,NOW(),0,0,0,NULL,NULL,NULL);
+				CREATE TABLE accounts(id BIGINT PRIMARY KEY, extra JSONB, deleted_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);
+				INSERT INTO accounts VALUES (3,'{"quota_used":5,"quota_daily_limit":100,"quota_daily_used":4,"quota_weekly_limit":100,"quota_weekly_used":3}',NULL,NOW());
+				UPDATE accounts SET extra=extra||jsonb_build_object('quota_daily_start',NOW()::text,'quota_weekly_start',NOW()::text) WHERE id=3;
+				CREATE TABLE scheduler_outbox(event_type TEXT, account_id BIGINT, group_id BIGINT, payload JSONB, dedup_key TEXT);
+				CREATE UNIQUE INDEX ON scheduler_outbox(dedup_key) WHERE dedup_key IS NOT NULL;
 			`)
 			require.NoError(t, err)
 			for _, migration := range []string{"191_media_task_charges.sql", "192_toapis_task_webhook.sql", "195_usage_logs_refund.sql", "251_compshare_h3_settlement.sql"} {
@@ -46,13 +55,25 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 			require.NoError(t, quota.Bind(ctx, 1, "request-1", "task-1"))
 			repo := &usageBillingRepository{db: db}
 			key := service.OpenAIImageTaskChargeHash("task-1", 1, 7)
+			task := &service.MetasoMediaTask{TaskID: "task-1", UserID: 1, APIKeyID: 7, QuotaRequestID: "request-1"}
 			cmd := &service.UsageBillingCommand{RequestID: "request-1", UserID: 1, APIKeyID: 7, AccountID: 3,
-				MetasoImageCharge: &service.MediaTaskChargeCommand{TaskKey: key, TaskID: "task-1", UserID: 1, APIKeyID: 7, Credits: 2.5, RequestID: "request-1"}}
+				AccountType: service.AccountTypeAPIKey, APIKeyQuotaCost: 2.5, APIKeyRateLimitCost: 2.5, AccountQuotaCost: 1.5,
+				MetasoImageCharge: &service.MediaTaskChargeCommand{TaskKey: key, TaskID: task.TaskID, UserID: 1, APIKeyID: 7,
+					Credits: 2.5, RequestID: "request-1", QuotaRequestID: task.QuotaRequestID}}
 			if payment == "subscription" {
 				id := int64(4)
 				cmd.SubscriptionID, cmd.SubscriptionCost = &id, 2.5
 			} else {
 				cmd.BalanceCost = 2.5
+				_, err = db.Exec(`UPDATE users SET balance=1 WHERE id=1`)
+				require.NoError(t, err)
+				_, err = repo.Apply(ctx, cmd)
+				require.ErrorIs(t, err, service.ErrInsufficientBalance)
+				applied, err := repo.MetasoImageBillingApplied(ctx, cmd.RequestID, cmd.APIKeyID)
+				require.NoError(t, err)
+				require.False(t, applied)
+				_, err = db.Exec(`UPDATE users SET balance=100 WHERE id=1`)
+				require.NoError(t, err)
 			}
 			applied, err := repo.Apply(ctx, cmd)
 			require.NoError(t, err)
@@ -60,11 +81,32 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 			replay, err := repo.Apply(ctx, cmd)
 			require.NoError(t, err)
 			require.False(t, replay.Applied)
+			// A later quota window must retain its own usage. Force a failure
+			// after all refund updates to verify the whole transition rolls back.
+			_, err = db.Exec(`
+				UPDATE api_keys SET window_5h_start=NOW()+INTERVAL '1 day',usage_5h=8 WHERE id=7;
+				UPDATE accounts SET extra=extra||'{"quota_daily_start":"2099-01-01T00:00:00Z","quota_daily_used":10}'::jsonb WHERE id=3;
+				ALTER TABLE usage_logs ADD CONSTRAINT fixture_reject_refund CHECK (refunded_at IS NULL);
+			`)
+			require.NoError(t, err)
+			refunded, err := repo.RefundMetasoImageCharge(ctx, task)
+			require.Error(t, err)
+			require.False(t, refunded)
+			var lockedQuota, lockedAccount float64
+			require.NoError(t, db.QueryRow(`SELECT quota_used FROM api_keys WHERE id=7`).Scan(&lockedQuota))
+			require.NoError(t, db.QueryRow(`SELECT (extra->>'quota_used')::numeric FROM accounts WHERE id=3`).Scan(&lockedAccount))
+			require.Equal(t, 3.5, lockedQuota)
+			require.Equal(t, 6.5, lockedAccount)
+			lockedSummary, err := quota.Summary(ctx, 1, 1)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, lockedSummary.Images.Reserved)
+			_, err = db.Exec(`ALTER TABLE usage_logs DROP CONSTRAINT fixture_reject_refund`)
+			require.NoError(t, err)
 			var refunds atomic.Int32
 			var wg sync.WaitGroup
 			for i := 0; i < 8; i++ {
 				wg.Go(func() {
-					refunded, err := repo.RefundMetasoImageCharge(ctx, key)
+					refunded, err := repo.RefundMetasoImageCharge(ctx, task)
 					if err != nil {
 						t.Error(err)
 					}
@@ -75,7 +117,6 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 			}
 			wg.Wait()
 			require.EqualValues(t, 1, refunds.Load())
-			require.NoError(t, quota.Settle(ctx, 1, "", "task-1", 0, "provider_failure"))
 			s, err := quota.Summary(ctx, 1, 1)
 			require.NoError(t, err)
 			require.EqualValues(t, 1, s.Images.Available)
@@ -87,6 +128,15 @@ func TestMetasoImagePostgresRefundIsAtomic(t *testing.T) {
 			require.Equal(t, 5.0, usage)
 			require.Zero(t, cost)
 			require.Equal(t, 2.5, refundedCredits)
+			var quotaUsed, fiveHours, oneDay, sevenDays, total, daily, weekly float64
+			var state string
+			require.NoError(t, db.QueryRow(`SELECT quota_used,usage_5h,usage_1d,usage_7d,status FROM api_keys WHERE id=7`).
+				Scan(&quotaUsed, &fiveHours, &oneDay, &sevenDays, &state))
+			require.Equal(t, []float64{1, 8, 0, 0}, []float64{quotaUsed, fiveHours, oneDay, sevenDays})
+			require.Equal(t, "active", state)
+			require.NoError(t, db.QueryRow(`SELECT (extra->>'quota_used')::numeric,(extra->>'quota_daily_used')::numeric,(extra->>'quota_weekly_used')::numeric FROM accounts WHERE id=3`).
+				Scan(&total, &daily, &weekly))
+			require.Equal(t, []float64{5, 10, 3}, []float64{total, daily, weekly})
 		})
 	}
 }

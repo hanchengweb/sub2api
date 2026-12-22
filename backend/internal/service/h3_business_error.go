@@ -83,9 +83,9 @@ const (
 var h3BizPolicies = map[h3BizCategory]h3BizPolicy{
 	// 空间满靠运维清理素材，十分钟后放一个请求探测；探测失败同样整笔退回，所以探得勤一点比停得久划算。
 	h3BizSpaceFull:    {Failover: true, ParkFor: 10 * time.Minute, ParkReason: h3ParkReasonSpaceFull, Status: http.StatusServiceUnavailable, Code: "h3_upstream_unavailable", Message: h3MsgUnavailable},
-	h3BizBalance:      {Failover: true, ParkFor: 30 * time.Minute, ParkReason: h3ParkReasonPayment, Status: http.StatusServiceUnavailable, Code: "h3_upstream_unavailable", Message: h3MsgUnavailable},
+	h3BizBalance:      {ParkFor: 30 * time.Minute, ParkReason: h3ParkReasonPayment, Status: http.StatusServiceUnavailable, Code: "h3_upstream_unavailable", Message: h3MsgUnavailable},
 	h3BizAccount:      {Failover: true, ParkFor: 30 * time.Minute, ParkReason: h3ParkReasonAccount, Status: http.StatusServiceUnavailable, Code: "h3_upstream_unavailable", Message: h3MsgUnavailable},
-	h3BizRateLimit:    {Failover: true, Status: http.StatusTooManyRequests, Code: "h3_upstream_busy", Message: h3MsgBusy},
+	h3BizRateLimit:    {Status: http.StatusTooManyRequests, Code: "h3_upstream_busy", Message: h3MsgBusy},
 	h3BizContent:      {Status: http.StatusUnprocessableEntity, Code: "h3_content_rejected", Message: h3MsgContent},
 	h3BizParams:       {Status: http.StatusBadRequest, Code: "h3_request_rejected", Message: h3MsgParams},
 	h3BizUnclassified: {Status: http.StatusServiceUnavailable, Code: "h3_upstream_unavailable", Message: h3MsgUnavailable},
@@ -149,11 +149,18 @@ func parseCompShareBusinessError(raw []byte) *h3BusinessError {
 func parseMetasoBusinessError(a *Account, raw []byte) *h3BusinessError {
 	status := 0
 	if gjson.GetBytes(raw, "type").String() == "error" && gjson.GetBytes(raw, "error").IsObject() {
-		n, err := strconv.Atoi(strings.TrimSpace(gjson.GetBytes(raw, "error.http_code").String()))
-		if err != nil {
-			return nil
+		switch {
+		case gjson.GetBytes(raw, "error.type").String() == "insufficient_balance_error":
+			status = http.StatusPaymentRequired
+		case gjson.GetBytes(raw, "error.type").String() == "rate_limit_error":
+			status = http.StatusTooManyRequests
+		default:
+			n, err := strconv.Atoi(strings.TrimSpace(gjson.GetBytes(raw, "error.http_code").String()))
+			if err != nil {
+				return nil
+			}
+			status = n
 		}
-		status = n
 	} else if code, ok := h3IntegralNonZero(gjson.GetBytes(raw, "base_resp.status_code")); ok {
 		switch code {
 		case 1002:

@@ -328,7 +328,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			scheduleDecision.Layer = "video_owner_binding"
 			if err != nil {
 				if errors.Is(err, service.ErrGrokVideoBindingNotFound) && replayRequestID == "" {
-					h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+					h.errorResponse(c, http.StatusNotFound, "not_found_error", "未找到该视频任务。")
 				} else {
 					c.Header("Retry-After", "15")
 					h.errorResponse(c, http.StatusServiceUnavailable, "video_status_temporarily_unavailable", "Video status is temporarily unavailable; continue querying the original task")
@@ -512,7 +512,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		if account.IsH3VideoAccount() {
 			ready := true
 			if endpoint == service.GrokMediaEndpointVideosGenerations {
-				// 还有别的 H3 账号可接力时，上游明确拒单会整笔释放预留并换账号；没有时按原行为立即拒绝。
+				// 仅允许已分类为可切换的拒单接力。余额不足或限流会原路结清。
 				exclude := make(map[int64]struct{}, len(failedAccountIDs)+1)
 				for id := range failedAccountIDs {
 					exclude[id] = struct{}{}
@@ -539,7 +539,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			} else if endpoint.IsVideoLookupRequest() {
 				snap, lookupErr := h.gatewayService.GetCompShareH3(requestCtx, requestID, subject.UserID, apiKey.ID)
 				if lookupErr != nil || snap == nil || snap.AccountID != account.ID {
-					h.errorResponse(c, 404, "not_found_error", "Video request not found")
+					h.errorResponse(c, 404, "not_found_error", "未找到该视频任务。")
 					ready = false
 				} else {
 					c.Set(service.CompShareH3ContextKey, snap)

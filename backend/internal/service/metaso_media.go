@@ -35,6 +35,11 @@ type MetasoMediaTask struct {
 	Lease          MetasoMediaLease
 	CreatedAt      time.Time
 	QuotaRequestID string
+	SubmissionKey  string
+	RequestID      string
+	PayloadHash    string
+	ImageTier      string
+	BillingPending bool
 	Video          bool
 	Failed         *MetasoImageFailure
 	RefundPending  bool
@@ -49,6 +54,8 @@ type MetasoMediaStore interface {
 	ReleaseMetasoMediaLease(context.Context, MetasoMediaLease) error
 	TrackMetasoMediaTask(context.Context, *MetasoMediaTask, time.Time, time.Duration) (bool, error)
 	GetMetasoMediaTask(context.Context, string) (*MetasoMediaTask, error)
+	GetMetasoImageSubmission(context.Context, string) (*MetasoMediaTask, error)
+	PruneMissingMetasoMediaTask(context.Context, string) error
 	DueMetasoMediaTasks(context.Context, time.Time, int64) ([]string, error)
 	UpdateMetasoMediaTask(context.Context, *MetasoMediaTask, time.Time, time.Duration, string) (int64, error)
 	LockMetasoMedia(context.Context, string, string, time.Duration) (bool, error)
@@ -58,6 +65,9 @@ type MetasoMediaStore interface {
 }
 
 func (s *OpenAIGatewayService) metasoMediaStore() MetasoMediaStore {
+	if s == nil {
+		return nil
+	}
 	store, _ := s.cache.(MetasoMediaStore)
 	return store
 }
@@ -94,11 +104,12 @@ func (s *OpenAIGatewayService) trackMetasoMedia(ctx context.Context, task *Metas
 	return err
 }
 
-func (s *OpenAIGatewayService) StartMetasoMediaReconciliation(quota OrganizationMediaQuotaRepository) {
+func (s *OpenAIGatewayService) StartMetasoMediaReconciliation(quota OrganizationMediaQuotaRepository, authCache APIKeyAuthCacheInvalidator) {
 	if s.metasoMediaStore() == nil {
 		return
 	}
 	s.metasoMediaQuota = quota
+	s.metasoMediaAuthCache = authCache
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopMetasoMedia = cancel
 	s.metasoMediaDone = make(chan struct{})
@@ -140,6 +151,25 @@ func (s *OpenAIGatewayService) reconcileMetasoMedia(ctx context.Context) {
 	}
 }
 
+// LookupMetasoImageTask uses the authenticated receipt before loading account
+// credentials. A temporary account read failure is a pending task, not a 404.
+func (s *OpenAIGatewayService) LookupMetasoImageTask(ctx context.Context, groupID *int64, taskID string, userID, keyID int64) (*MetasoImageTaskResponse, int64, error) {
+	store := s.metasoMediaStore()
+	if store == nil {
+		return nil, 0, nil
+	}
+	key := OpenAIImageTaskSessionHash(taskID, userID, keyID)
+	task, err := store.GetMetasoMediaTask(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	if task == nil || task.GroupID != derefGroupID(groupID) || task.UserID != userID || task.APIKeyID != keyID || task.Video {
+		return nil, 0, nil
+	}
+	out, err := s.pollMetasoMedia(ctx, key, false)
+	return &out, task.AccountID, err
+}
+
 func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, background bool) (MetasoImageTaskResponse, error) {
 	store := s.metasoMediaStore()
 	if store == nil {
@@ -158,9 +188,12 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		}()
 	}
 	task, err := store.GetMetasoMediaTask(ctx, key)
-	if task == nil || err != nil {
-		if background {
-			_, _ = store.UpdateMetasoMediaTask(ctx, &MetasoMediaTask{Key: key}, time.Time{}, metasoMediaRetention, "")
+	if err != nil {
+		return MetasoImageTaskResponse{}, err
+	}
+	if task == nil {
+		if background && locked {
+			_ = store.PruneMissingMetasoMediaTask(ctx, key)
 		}
 		return MetasoImageTaskResponse{}, errors.New("MiniMax H3 任务暂时无法查询。")
 	}
@@ -172,24 +205,33 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	}
 	now := time.Now()
 	if task.RefundPending {
+		if !task.Settled && now.Sub(task.CreatedAt) >= 24*time.Hour {
+			if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
+				return MetasoImageTaskResponse{}, err
+			}
+		}
 		return s.commitMetasoImageFailure(ctx, store, task, now)
 	}
-	account, err := s.accountRepo.GetByID(ctx, task.AccountID)
-	if err != nil {
-		if background {
-			_, _ = store.UpdateMetasoMediaTask(ctx, task, now.Add(metasoMediaPollInterval), metasoMediaRetention, "")
+	if task.Failed != nil && now.Sub(task.CreatedAt) >= 24*time.Hour {
+		return s.recheckMetasoImage(ctx, store, task, now, false, "")
+	}
+	queryCtx, queryCancel := context.WithTimeout(ctx, 18*time.Second)
+	account, queryErr := s.accountRepo.GetByID(queryCtx, task.AccountID)
+	var status int
+	var raw []byte
+	if queryErr == nil {
+		path := metasoImageQueryPath
+		if task.Video {
+			path = metasoVideoQueryPath
 		}
-		return MetasoImageTaskResponse{}, err
+		status, raw, queryErr = s.metasoMediaRequest(queryCtx, account, http.MethodGet, path+task.TaskID, "", nil)
 	}
-	path := metasoImageQueryPath
-	if task.Video {
-		path = metasoVideoQueryPath
-	}
-	status, raw, queryErr := s.metasoMediaRequest(ctx, account, http.MethodGet, path+task.TaskID, "", nil)
+	queryCancel()
 	// Once the upstream has replied, finish the ledger transition even if the
 	// polling client disconnected during the request.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
+	now = time.Now()
 	next := now.Add(metasoMediaPollInterval)
 	upstreamStatus := gjson.GetBytes(raw, "task.status").String()
 	providerTerminal := queryErr == nil && !metasoImageBusinessError(status, raw) &&
@@ -198,7 +240,9 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	if task.Video {
 		if providerTerminal || now.Sub(task.CreatedAt) >= metasoMediaRetention {
 			next = time.Time{}
-			s.releaseMetasoMedia(ctx, task.Lease)
+			if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
+				return MetasoImageTaskResponse{}, err
+			}
 		}
 		_, err = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 		return MetasoImageTaskResponse{}, err
@@ -207,7 +251,7 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	out, terminal := normalizeMetasoImageQuery(task.TaskID, status, raw)
 	// An HTTP transport deadline can occur before or after a response arrives.
 	// Keep polling until the overall image deadline in that case.
-	if queryErr != nil && status == 0 {
+	if queryErr != nil {
 		out = newMetasoImageTaskResponse(task.TaskID, "running")
 		terminal = false
 	}
@@ -217,7 +261,16 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 	if task.Failed != nil {
 		return s.recheckMetasoImage(ctx, store, task, now, providerTerminal, upstreamStatus)
 	}
-	if !terminal && out.Status == "running" && now.Sub(task.CreatedAt) >= metasoImageWait {
+	if task.BillingPending && out.Status == "completed" {
+		applied, _ := s.metasoImageBillingApplied(ctx, task)
+		if applied {
+			task.BillingPending = false
+		} else {
+			out = newMetasoImageTaskResponse(task.TaskID, "running")
+			terminal = false
+		}
+	}
+	if !terminal && now.Sub(task.CreatedAt) >= metasoImageWait {
 		out = metasoImageFailed(task.TaskID, &MetasoImageFailure{Code: "image_wait_expired",
 			Message: "图片生成等待超时，已释放本次预留额度。"})
 	}
@@ -235,7 +288,9 @@ func (s *OpenAIGatewayService) pollMetasoMedia(ctx context.Context, key string, 
 		}
 		task.Settled = true
 		next = time.Time{}
-		s.releaseMetasoMedia(ctx, task.Lease)
+		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
 	}
 	_, err = store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, "")
 	return out, err
@@ -249,9 +304,12 @@ func (s *OpenAIGatewayService) commitMetasoImageFailure(ctx context.Context, sto
 		return MetasoImageTaskResponse{}, err
 	}
 	task.RefundPending = false
+	task.BillingPending = false
 	next := time.Time{}
 	if task.Settled {
-		s.releaseMetasoMedia(ctx, task.Lease)
+		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
 	} else {
 		next = now.Add(metasoMediaRecheckDelay)
 	}
@@ -259,14 +317,14 @@ func (s *OpenAIGatewayService) commitMetasoImageFailure(ctx context.Context, sto
 	return out, err
 }
 
-func (s *OpenAIGatewayService) RecordMetasoImageUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
+func (s *OpenAIGatewayService) RecordMetasoImageUsage(ctx context.Context, input *OpenAIRecordUsageInput) (MetasoImageTaskResponse, error) {
 	store := s.metasoMediaStore()
 	taskID := input.Result.ResponseID
 	key := OpenAIImageTaskSessionHash(taskID, input.User.ID, input.APIKey.ID)
 	token := uuid.NewString()
 	locked, err := store.LockMetasoMedia(ctx, key, token, 45*time.Second)
 	if err != nil || !locked {
-		return errors.New("H3 image receipt is temporarily locked")
+		return MetasoImageTaskResponse{}, errors.New("H3 image receipt is temporarily locked")
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -275,57 +333,100 @@ func (s *OpenAIGatewayService) RecordMetasoImageUsage(ctx context.Context, input
 	}()
 	task, err := store.GetMetasoMediaTask(ctx, key)
 	if task == nil || err != nil {
-		return errors.New("H3 image receipt is unavailable")
+		return MetasoImageTaskResponse{}, errors.New("H3 image receipt is unavailable")
 	}
 	if task.Failed != nil {
-		// A failure or timeout may have been processed before a create replay.
-		// Do not recreate the charge after its terminal refund.
-		return nil
+		if task.RefundPending {
+			return MetasoImageTaskResponse{}, errors.New("H3 image refund is pending")
+		}
+		return metasoImageFailed(taskID, task.Failed), nil
 	}
-	if err := s.RecordUsage(ctx, input); err != nil {
-		return err
+	if task.QuotaRequestID != "" && s.metasoMediaQuota != nil {
+		if err := s.metasoMediaQuota.Bind(ctx, task.UserID, task.QuotaRequestID, taskID); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
 	}
-	return s.BindOpenAIImageTaskAccount(ctx, input.APIKey.GroupID, taskID, input.User.ID, input.APIKey.ID, input.Account.ID)
+	if task.BillingPending {
+		applied, err := s.metasoImageBillingApplied(ctx, task)
+		if err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
+		if !applied {
+			if time.Since(task.CreatedAt) >= metasoImageWait {
+				return MetasoImageTaskResponse{}, errors.New("H3 image billing deadline expired")
+			}
+			input.MetasoQuotaRequestID = task.QuotaRequestID
+			if err := s.RecordUsage(ctx, input); err != nil {
+				return MetasoImageTaskResponse{}, err
+			}
+		}
+		task.BillingPending = false
+		if _, err := store.UpdateMetasoMediaTask(ctx, task, time.Now().Add(metasoMediaPollInterval), metasoMediaRetention, ""); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
+	}
+	if err := s.BindOpenAIImageTaskAccount(ctx, input.APIKey.GroupID, taskID, input.User.ID, input.APIKey.ID, input.Account.ID); err != nil {
+		return MetasoImageTaskResponse{}, err
+	}
+	return newMetasoImageTaskResponse(taskID, "queued"), nil
+}
+
+func (s *OpenAIGatewayService) metasoImageBillingApplied(ctx context.Context, task *MetasoMediaTask) (bool, error) {
+	repo, ok := s.usageBillingRepo.(interface {
+		MetasoImageBillingApplied(context.Context, string, int64) (bool, error)
+	})
+	if !ok || task.RequestID == "" {
+		return false, nil
+	}
+	return repo.MetasoImageBillingApplied(ctx, task.RequestID, task.APIKeyID)
 }
 
 func (s *OpenAIGatewayService) settleMetasoImage(ctx context.Context, task *MetasoMediaTask, outcome MetasoImageTaskResponse) error {
-	if s.metasoMediaQuota != nil && task.QuotaRequestID != "" {
-		units, measurement := int64(1), "provider_output"
-		if outcome.Status == "failed" {
-			units, measurement = 0, "provider_failure"
-		}
-		if err := s.metasoMediaQuota.Settle(ctx, task.UserID, task.QuotaRequestID, task.TaskID, units, measurement); err != nil {
-			return err
-		}
-	}
-	if OpenAIImageTaskFailed(marshalMetasoImageTask(outcome)) {
+	if outcome.Status == "failed" {
 		return s.refundMetasoImageCharge(ctx, task)
+	}
+	if s.metasoMediaQuota != nil && task.QuotaRequestID != "" {
+		return s.metasoMediaQuota.Settle(ctx, task.UserID, task.QuotaRequestID, task.TaskID, 1, "provider_output")
 	}
 	return nil
 }
 
 func (s *OpenAIGatewayService) refundMetasoImageCharge(ctx context.Context, task *MetasoMediaTask) error {
 	repo, ok := s.usageBillingRepo.(interface {
-		RefundMetasoImageCharge(context.Context, string) (bool, error)
+		RefundMetasoImageCharge(context.Context, *MetasoMediaTask) (bool, error)
 	})
 	if !ok {
 		return errors.New("H3 image refund repository unavailable")
 	}
-	refunded, err := repo.RefundMetasoImageCharge(ctx, OpenAIImageTaskChargeHash(task.TaskID, task.UserID, task.APIKeyID))
+	_, err := repo.RefundMetasoImageCharge(ctx, task)
 	if err != nil {
 		return err
 	}
-	if refunded && s.billingCacheService != nil {
-		_ = s.billingCacheService.InvalidateUserBalance(ctx, task.UserID)
-		_ = s.billingCacheService.InvalidateSubscription(ctx, task.UserID, task.GroupID)
+	s.billingCacheService.invalidateMetasoImageUsage(ctx, task.UserID, task.GroupID, task.APIKeyID)
+	if s.metasoMediaAuthCache != nil {
+		s.metasoMediaAuthCache.InvalidateAuthCacheByUserID(ctx, task.UserID)
 	}
 	return nil
+}
+
+func (s *BillingCacheService) invalidateMetasoImageUsage(ctx context.Context, userID, groupID, apiKeyID int64) {
+	if s == nil {
+		return
+	}
+	_ = s.InvalidateUserBalance(ctx, userID)
+	if groupID > 0 {
+		_ = s.InvalidateSubscription(ctx, userID, groupID)
+	}
+	_ = s.InvalidateAPIKeyRateLimit(ctx, apiKeyID)
 }
 
 func (s *OpenAIGatewayService) recheckMetasoImage(ctx context.Context, store MetasoMediaStore, task *MetasoMediaTask, now time.Time, terminal bool, upstreamStatus string) (MetasoImageTaskResponse, error) {
 	next := now.Add(metasoMediaRecheckDelay)
 	day := ""
 	if terminal || now.Sub(task.CreatedAt) >= 24*time.Hour {
+		if err := store.ReleaseMetasoMediaLease(ctx, task.Lease); err != nil {
+			return MetasoImageTaskResponse{}, err
+		}
 		task.Settled = true
 		next = time.Time{}
 		if upstreamStatus == "succeeded" && terminal {
@@ -336,9 +437,6 @@ func (s *OpenAIGatewayService) recheckMetasoImage(ctx context.Context, store Met
 	}
 	count, err := store.UpdateMetasoMediaTask(ctx, task, next, metasoMediaRetention, day)
 	if err == nil && next.IsZero() {
-		if terminal {
-			s.releaseMetasoMedia(ctx, task.Lease)
-		}
 		if count > 0 {
 			slog.Warn("h3_image_orphan_succeeded", "task_id", task.TaskID, "account_id", task.AccountID,
 				"organization_user_id", task.UserID, "utc_day", day, "daily_count", count)

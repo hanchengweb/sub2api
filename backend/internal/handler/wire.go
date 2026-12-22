@@ -140,7 +140,7 @@ func ProvideOpenAIGatewayHandler(
 	h.securityAuditCoordinator = coordinator
 	h.grokMediaEligibilityProber = grokQuotaService
 	h.mediaQuota = mediaQuota
-	gatewayService.StartMetasoMediaReconciliation(mediaQuota)
+	gatewayService.StartMetasoMediaReconciliation(mediaQuota, apiKeyService)
 	return h
 }
 

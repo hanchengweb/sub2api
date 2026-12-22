@@ -71,6 +71,11 @@ func TestMetasoH3URLsAndContentLinkValidation(t *testing.T) {
 		"https://cdn-files.compshare.cn/x.mp4",
 		"https://metaso.cn/other/path",
 		"https://user@metaso.cn/api/minimax/v2/video_generation/t1/content",
+		"https://files.metaso.cn/api/minimax/v2/video_generation/t1/content?expires=1",
+		"https://files.metaso.cn/api/minimax/v2/video_generation/t1/content?expires=abc&signature=s",
+		"https://files.metaso.cn/api/minimax/v2/video_generation/t1/content?expires=0&signature=s",
+		"https://files.metaso.cn/api/minimax/v2/video_generation/t1/content?expires=1&signature=s&signature=x",
+		"https://files.metaso.cn/api/minimax/v2/video_generation/t1/content?expires=1&signature=s#other",
 	} {
 		_, err = h3ContentURL(a, ready(bad))
 		require.Error(t, err, bad)
@@ -130,20 +135,19 @@ func TestMetasoH3EligibilityOnlyAcceptsWhatItsPriceTableCovers(t *testing.T) {
 	}
 }
 
-func TestH3SubmissionClassificationKeepsCompShareBehaviorAndNeverRetriesUnknown(t *testing.T) {
+func TestH3SubmissionClassificationStopsQuotaAndUnknownOutcomes(t *testing.T) {
 	metaso, compshare := metasoH3TestAccount(), compShareH3TestAccount()
-	for status, want := range map[int]h3SubmissionOutcome{400: h3SubmissionFailover, 401: h3SubmissionFailover, 402: h3SubmissionFailover, 403: h3SubmissionFailover, 429: h3SubmissionFailover, 422: h3SubmissionReject, 404: h3SubmissionUnknown, 409: h3SubmissionUnknown, 500: h3SubmissionUnknown, 503: h3SubmissionUnknown, 302: h3SubmissionUnknown} {
+	for status, want := range map[int]h3SubmissionOutcome{400: h3SubmissionFailover, 401: h3SubmissionFailover, 402: h3SubmissionReject, 403: h3SubmissionFailover, 429: h3SubmissionReject, 422: h3SubmissionReject, 404: h3SubmissionUnknown, 409: h3SubmissionUnknown, 500: h3SubmissionUnknown, 503: h3SubmissionUnknown, 302: h3SubmissionUnknown} {
 		require.Equal(t, want, h3ClassifySubmission(metaso, status), "metaso %d", status)
 	}
-	// CompShare 与改动前完全一致：这五个状态码是明确拒绝，其他一律未知（包括 402）。
-	for status, want := range map[int]h3SubmissionOutcome{400: h3SubmissionReject, 422: h3SubmissionReject, 401: h3SubmissionFailover, 403: h3SubmissionFailover, 429: h3SubmissionFailover, 402: h3SubmissionUnknown, 500: h3SubmissionUnknown, 502: h3SubmissionUnknown, 504: h3SubmissionUnknown, 302: h3SubmissionUnknown} {
+	for status, want := range map[int]h3SubmissionOutcome{400: h3SubmissionReject, 422: h3SubmissionReject, 401: h3SubmissionFailover, 403: h3SubmissionFailover, 429: h3SubmissionReject, 402: h3SubmissionReject, 500: h3SubmissionUnknown, 502: h3SubmissionUnknown, 504: h3SubmissionUnknown, 302: h3SubmissionUnknown} {
 		require.Equal(t, want, h3ClassifySubmission(compshare, status), "compshare %d", status)
 	}
 	// 优云的拒绝保留原来的 HTTP 状态；错误码与文案不再带上游名字，也不再是英文。
 	status, code, message := h3SubmissionRejection(compshare, 429)
 	require.Equal(t, 429, status)
-	require.Equal(t, "h3_request_rejected", code)
-	require.Equal(t, h3MsgParams, message)
+	require.Equal(t, "h3_upstream_busy", code)
+	require.Equal(t, h3MsgBusy, message)
 	for _, word := range []string{"CompShare", "Metaso", "优云", "秘塔"} {
 		require.NotContains(t, message, word)
 		require.NotContains(t, code, word)

@@ -65,6 +65,25 @@ func mediaGrant(id string, images, seconds int64) service.MediaQuotaGrant {
 func mediaClaim(id, kind string, n int64) service.MediaQuotaClaim {
 	return service.MediaQuotaClaim{UserID: 1, APIKeyID: 7, RequestID: id, Digest: strings.Repeat("a", 64), Kind: kind, Model: "fixture-model", Units: n}
 }
+
+func TestOrganizationMediaQuotaReplayRequiresOwningAPIKey(t *testing.T) {
+	_, quota := mediaQuotaTestDB(t)
+	ctx := context.Background()
+	_, err := quota.Grant(ctx, 1, mediaGrant("key-replay", 1, 0))
+	require.NoError(t, err)
+	claim := mediaClaim("owned-request", "image", 1)
+	_, err = quota.Reserve(ctx, claim)
+	require.NoError(t, err)
+	require.NoError(t, quota.Bind(ctx, claim.UserID, claim.RequestID, "owned-task"))
+	replay, err := quota.Reserve(ctx, claim)
+	require.NoError(t, err)
+	require.True(t, replay.Replay)
+	require.Equal(t, "owned-task", replay.TaskID)
+	claim.APIKeyID++
+	replay, err = quota.Reserve(ctx, claim)
+	require.ErrorIs(t, err, service.ErrMediaQuotaConflict)
+	require.Nil(t, replay)
+}
 func TestOrganizationMediaQuotaConcurrentLastUnit(t *testing.T) {
 	for _, kind := range []string{"image", "video"} {
 		t.Run(kind, func(t *testing.T) {

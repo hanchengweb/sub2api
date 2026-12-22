@@ -70,6 +70,9 @@ func (c *gatewayCache) ReleaseMetasoMediaLease(ctx context.Context, lease servic
 
 var trackMetasoMediaTask = redis.NewScript(`
 	if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 0 end
+	if ARGV[7] ~= '' then
+		redis.call('SET', KEYS[5], ARGV[4], 'EX', ARGV[2])
+	end
 	redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
 	redis.call('ZADD', KEYS[3], 'XX', ARGV[5], ARGV[6])
 	redis.call('ZADD', KEYS[4], 'XX', ARGV[5], ARGV[6])
@@ -83,30 +86,54 @@ func (c *gatewayCache) TrackMetasoMediaTask(ctx context.Context, task *service.M
 	}
 	keys := metasoLeaseKeys(task.Lease)
 	added, err := trackMetasoMediaTask.Run(ctx, c.rdb,
-		[]string{metasoMediaPrefix + "task:" + task.Key, metasoMediaDueKey, keys[0], keys[2]},
-		data, int64(ttl.Seconds()), due.UnixMilli(), task.Key, task.CreatedAt.Add(ttl).UnixMilli(), task.Lease.ID).Int()
+		[]string{metasoMediaPrefix + "task:" + task.Key, metasoMediaDueKey, keys[0], keys[2], metasoMediaPrefix + "image_request:" + task.SubmissionKey},
+		data, int64(ttl.Seconds()), due.UnixMilli(), task.Key, task.CreatedAt.Add(ttl).UnixMilli(), task.Lease.ID, task.SubmissionKey).Int()
 	return added == 1, err
 }
 
 func (c *gatewayCache) GetMetasoMediaTask(ctx context.Context, key string) (*service.MetasoMediaTask, error) {
 	var task service.MetasoMediaTask
 	data, err := c.rdb.Get(ctx, metasoMediaPrefix+"task:"+key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &task, json.Unmarshal(data, &task)
 }
 
-func (c *gatewayCache) DueMetasoMediaTasks(ctx context.Context, now time.Time, limit int64) ([]string, error) {
-	// Tasks expire after the provider query window. Prune stale set members
-	// even after a prolonged outage so a missing receipt cannot block the queue.
-	if err := c.rdb.ZRemRangeByScore(ctx, metasoMediaDueKey, "-inf",
-		strconv.FormatInt(now.Add(-7*24*time.Hour).UnixMilli(), 10)).Err(); err != nil {
+func (c *gatewayCache) GetMetasoImageSubmission(ctx context.Context, key string) (*service.MetasoMediaTask, error) {
+	taskKey, err := c.rdb.Get(ctx, metasoMediaPrefix+"image_request:"+key).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
+	task, err := c.GetMetasoMediaTask(ctx, taskKey)
+	if err == nil && task == nil {
+		return nil, errors.New("H3 image request references a missing receipt")
+	}
+	return task, err
+}
+
+func (c *gatewayCache) DueMetasoMediaTasks(ctx context.Context, now time.Time, limit int64) ([]string, error) {
 	return c.rdb.ZRangeByScore(ctx, metasoMediaDueKey, &redis.ZRangeBy{
 		Min: "-inf", Max: strconv.FormatInt(now.UnixMilli(), 10), Count: limit,
 	}).Result()
+}
+
+var pruneMissingMetasoMediaTask = redis.NewScript(`
+	if redis.call('EXISTS', KEYS[1]) == 0 then
+		redis.call('ZREM', KEYS[2], ARGV[1])
+	end
+	return 0
+`)
+
+func (c *gatewayCache) PruneMissingMetasoMediaTask(ctx context.Context, key string) error {
+	return pruneMissingMetasoMediaTask.Run(ctx, c.rdb,
+		[]string{metasoMediaPrefix + "task:" + key, metasoMediaDueKey}, key).Err()
 }
 
 var updateMetasoMediaTask = redis.NewScript(`

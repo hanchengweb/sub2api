@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,8 +45,9 @@ func newMetasoImageHandlerFixture(t *testing.T) (*h3Fixture, *mediaQuotaStub) {
 	price := 2.5
 	f.apiKey.Group.ImagePrice1K = &price
 	quota := &mediaQuotaStub{enabled: true}
+	f.receipts.imageQuota = quota
 	f.handler.mediaQuota = quota
-	f.gateway.StartMetasoMediaReconciliation(quota)
+	f.gateway.StartMetasoMediaReconciliation(quota, nil)
 	t.Cleanup(f.gateway.StopMetasoMediaReconciliation)
 	f.router.POST("/v1/images/generations", f.handler.OrganizationMediaQuotaMiddleware(), f.handler.GrokImages)
 	f.router.GET("/v1/images/generations/:task_id", f.handler.OrganizationMediaQuotaMiddleware(), f.handler.ImageGenerationTask)
@@ -106,6 +108,21 @@ func TestMetasoImageQueryFailureRefundsOnlyOnce(t *testing.T) {
 	require.JSONEq(t, `{"model":"MiniMax-H3-Image","prompt":"纸船","size":"1376x768"}`, string(first.Body))
 	require.Equal(t, []string{"image-123"}, quota.bindings)
 	require.Len(t, f.receipts.imageCharges, 1)
+	f.accounts.missingOnGet[h3MetasoAccountID] = true
+	lookupUnavailable := httptest.NewRecorder()
+	f.router.ServeHTTP(lookupUnavailable, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+	require.Equal(t, http.StatusOK, lookupUnavailable.Code, lookupUnavailable.Body.String())
+	require.Equal(t, "running", gjson.Get(lookupUnavailable.Body.String(), "status").String())
+	require.Len(t, f.upstream.snapshot(), 1)
+	delete(f.accounts.missingOnGet, h3MetasoAccountID)
+	lookup := httptest.NewRecorder()
+	f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+	require.Equal(t, "running", gjson.Get(lookup.Body.String(), "status").String())
+	require.Empty(t, quota.settlements)
+	require.Zero(t, f.receipts.imageRefunds)
+	f.upstream.status = func(_, _ string) (int, string) {
+		return 200, `{"task":{"id":"image-123","status":"failed","error_message":"metaso raw detail"}}`
+	}
 	for i := 0; i < 2; i++ {
 		lookup := httptest.NewRecorder()
 		f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
@@ -116,5 +133,39 @@ func TestMetasoImageQueryFailureRefundsOnlyOnce(t *testing.T) {
 	require.Equal(t, 1, f.receipts.imageRefunds)
 	require.Equal(t, []int64{0}, quota.settlements)
 	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/image_generation",
+		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123",
+		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123"}, f.upstream.hostPaths())
+}
+
+func TestMetasoImageRecoversPendingChargeWithoutSubmittingAgain(t *testing.T) {
+	f, quota := newMetasoImageHandlerFixture(t)
+	f.upstream.create = func(string, int) (int, string, error) { return 200, `{"task_id":"image-123"}`, nil }
+	f.upstream.status = func(_, _ string) (int, string) {
+		return 200, `{"task":{"id":"image-123","status":"succeeded","content":{"url":"https://files.metaso.cn/file?expires=1&signature=x"}}}`
+	}
+	f.receipts.imageApplyErr = errors.New("temporary billing outage")
+	rec := postMetasoImage(f)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Equal(t, "pending_billing", gjson.Get(rec.Body.String(), "status").String())
+	require.Equal(t, "media-fixture-request", gjson.Get(rec.Body.String(), "request_id").String())
+	require.Empty(t, f.receipts.imageCharges)
+	require.Equal(t, []string{"image-123"}, quota.bindings)
+	require.Empty(t, quota.settlements)
+	lookup := httptest.NewRecorder()
+	f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+	require.Equal(t, "running", gjson.Get(lookup.Body.String(), "status").String())
+	require.Empty(t, quota.settlements)
+	quota.replay = &service.MediaQuotaReservation{TaskID: "image-123", Status: "submitted", Replay: true}
+	f.receipts.imageApplyErr = nil
+	rec = postMetasoImage(f)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"id":"image-123","task_id":"image-123","status":"queued"}`, rec.Body.String())
+	require.Len(t, f.receipts.imageCharges, 1)
+	lookup = httptest.NewRecorder()
+	f.router.ServeHTTP(lookup, httptest.NewRequest(http.MethodGet, "/v1/images/generations/image-123", nil))
+	require.Equal(t, "completed", gjson.Get(lookup.Body.String(), "status").String())
+	require.Equal(t, []int64{1}, quota.settlements)
+	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/image_generation",
+		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123",
 		"GET metaso.cn/api/minimax/v2/query/image_generation/image-123"}, f.upstream.hostPaths())
 }

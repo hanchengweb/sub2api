@@ -227,12 +227,13 @@ type OpenAIUsage struct {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
-	CompShareH3     *CompShareH3Snapshot
-	MetasoImageTask bool
-	RequestID       string
-	ResponseID      string
-	Usage           OpenAIUsage
-	Model           string // 原始模型（用于响应和日志显示）
+	CompShareH3            *CompShareH3Snapshot
+	MetasoImageTask        bool
+	ImageRecoveryRequestID string
+	RequestID              string
+	ResponseID             string
+	Usage                  OpenAIUsage
+	Model                  string // 原始模型（用于响应和日志显示）
 	// BillingModel is the model used for cost calculation.
 	// When non-empty, CalculateCost uses this instead of Model.
 	// This is set by the Anthropic Messages conversion path where
@@ -426,6 +427,7 @@ type OpenAIGatewayService struct {
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor
 	metasoMediaQuota      OrganizationMediaQuotaRepository
+	metasoMediaAuthCache  APIKeyAuthCacheInvalidator
 	stopMetasoMedia       context.CancelFunc
 	metasoMediaDone       chan struct{}
 

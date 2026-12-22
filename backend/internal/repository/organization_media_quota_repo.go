@@ -124,10 +124,13 @@ func reserveOrganizationMediaQuota(ctx context.Context, tx *sql.Tx, c service.Me
 	if err != nil {
 		return nil, err
 	}
-	var digest string
-	err = tx.QueryRowContext(ctx, `SELECT digest FROM organization_media_reservations WHERE user_id=$1 AND request_id=$2`, c.UserID, c.RequestID).Scan(&digest)
+	var digest, kind string
+	var ownerKeyID int64
+	err = tx.QueryRowContext(ctx, `SELECT digest,kind,api_key_id FROM organization_media_reservations WHERE user_id=$1 AND request_id=$2`, c.UserID, c.RequestID).Scan(&digest, &kind, &ownerKeyID)
 	if err == nil {
-		if digest != c.Digest {
+		// Image and video task lookup is bound to the originating key. Audio
+		// and 3D tasks belong to the organization and support key rotation.
+		if digest != c.Digest || kind != c.Kind || ((kind == "image" || kind == "video") && ownerKeyID != c.APIKeyID) {
 			return nil, service.ErrMediaQuotaConflict
 		}
 		v, e := scanMediaReservation(tx.QueryRowContext(ctx, `SELECT `+mediaReservationColumns+` FROM organization_media_reservations WHERE user_id=$1 AND request_id=$2`, c.UserID, c.RequestID))

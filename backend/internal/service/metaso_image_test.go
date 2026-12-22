@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -44,6 +45,8 @@ type metasoImagePollStore struct {
 	due        time.Time
 	orphanDays []string
 	released   int
+	readErr    error
+	pruned     int
 }
 
 func (m *metasoImagePollStore) LockMetasoMedia(context.Context, string, string, time.Duration) (bool, error) {
@@ -51,8 +54,18 @@ func (m *metasoImagePollStore) LockMetasoMedia(context.Context, string, string, 
 }
 func (m *metasoImagePollStore) UnlockMetasoMedia(context.Context, string, string) error { return nil }
 func (m *metasoImagePollStore) GetMetasoMediaTask(context.Context, string) (*MetasoMediaTask, error) {
+	if m.readErr != nil {
+		return nil, m.readErr
+	}
+	if m.task.Key == "" {
+		return nil, nil
+	}
 	task := m.task
 	return &task, nil
+}
+func (m *metasoImagePollStore) PruneMissingMetasoMediaTask(context.Context, string) error {
+	m.pruned++
+	return nil
 }
 func (m *metasoImagePollStore) UpdateMetasoMediaTask(_ context.Context, task *MetasoMediaTask, due time.Time, _ time.Duration, orphanDay string) (int64, error) {
 	m.task = *task
@@ -67,9 +80,15 @@ func (m *metasoImagePollStore) ReleaseMetasoMediaLease(context.Context, MetasoMe
 	return nil
 }
 
-type metasoImagePollAccount struct{ AccountRepository }
+type metasoImagePollAccount struct {
+	AccountRepository
+	err error
+}
 
-func (metasoImagePollAccount) GetByID(_ context.Context, id int64) (*Account, error) {
+func (m metasoImagePollAccount) GetByID(_ context.Context, id int64) (*Account, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &Account{ID: id, Platform: PlatformGrok, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{"base_url": "https://metaso.cn", "api_key": "fixture-key"}}, nil
 }
@@ -77,9 +96,15 @@ func (metasoImagePollAccount) GetByID(_ context.Context, id int64) (*Account, er
 type metasoImagePollBilling struct {
 	UsageBillingRepository
 	refunds int
+	quota   *metasoImagePollQuota
 }
 
-func (m *metasoImagePollBilling) RefundMetasoImageCharge(context.Context, string) (bool, error) {
+func (m *metasoImagePollBilling) RefundMetasoImageCharge(ctx context.Context, task *MetasoMediaTask) (bool, error) {
+	if m.quota != nil && task.QuotaRequestID != "" {
+		if err := m.quota.Settle(ctx, task.UserID, task.QuotaRequestID, task.TaskID, 0, "provider_failure"); err != nil {
+			return false, err
+		}
+	}
 	m.refunds++
 	return true, nil
 }
@@ -100,7 +125,7 @@ func TestMetasoImageTimeoutRechecksLateSuccess(t *testing.T) {
 		CreatedAt: time.Now().Add(-metasoImageWait - time.Minute), QuotaRequestID: "media-fixture",
 	}}
 	quota := &metasoImagePollQuota{}
-	billing := &metasoImagePollBilling{}
+	billing := &metasoImagePollBilling{quota: quota}
 	upstream := &httpUpstreamStub{}
 	respond := func(body string) {
 		upstream.resp = &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}
@@ -128,6 +153,39 @@ func TestMetasoImageTimeoutRechecksLateSuccess(t *testing.T) {
 	_, err = gateway.pollMetasoMedia(ctx, "fixture", true)
 	require.NoError(t, err)
 	require.Len(t, store.orphanDays, 1)
+}
+
+func TestMetasoImageReadErrorsPreserveReceiptAndDeadlines(t *testing.T) {
+	ctx := context.Background()
+	temporary := errors.New("temporary storage outage")
+	billing := &metasoImagePollBilling{}
+	store := &metasoImagePollStore{
+		task:    MetasoMediaTask{Key: "fixture", TaskID: "123", CreatedAt: time.Now().Add(-metasoImageWait - time.Minute)},
+		readErr: temporary,
+	}
+	gateway := &OpenAIGatewayService{cache: store, accountRepo: metasoImagePollAccount{err: temporary}, usageBillingRepo: billing}
+	_, err := gateway.pollMetasoMedia(ctx, "fixture", true)
+	require.ErrorIs(t, err, temporary)
+	require.Zero(t, store.pruned)
+	require.Equal(t, "123", store.task.TaskID)
+	require.Zero(t, billing.refunds)
+	store.readErr = nil
+	out, err := gateway.pollMetasoMedia(ctx, "fixture", true)
+	require.NoError(t, err)
+	require.Equal(t, "image_wait_expired", out.Error.Code)
+	require.Equal(t, 1, billing.refunds)
+	require.Zero(t, store.released)
+	store.task.CreatedAt = time.Now().Add(-25 * time.Hour)
+	out, err = gateway.pollMetasoMedia(ctx, "fixture", true)
+	require.NoError(t, err)
+	require.Equal(t, "failed", out.Status)
+	require.Equal(t, 1, store.released)
+	require.True(t, store.due.IsZero())
+	require.Equal(t, 1, billing.refunds)
+	store.task = MetasoMediaTask{}
+	_, err = gateway.pollMetasoMedia(ctx, "missing", true)
+	require.Error(t, err)
+	require.Equal(t, 1, store.pruned)
 }
 
 func TestMetasoImageResolution(t *testing.T) {
@@ -192,9 +250,9 @@ func TestMetasoImageFailureAndSignedURL(t *testing.T) {
 		{422, `{"error":{"message":"metaso content error (1026)"}}`, "content_rejected"},
 		{200, `{"base_resp":{"status_code":1026,"status_message":"metaso raw message"}}`, "content_rejected"},
 		{503, `{"task":{"status":"running"}}`, "image_generation_failed"},
-		{200, `{"task":{"status":"failed","error_message":"秘塔图片生成触发内容安全审核"}}`, "content_rejected"},
+		{200, `{"task":{"id":"test-123","status":"failed","error_message":"秘塔图片生成触发内容安全审核"}}`, "content_rejected"},
 	} {
-		got, _ := normalizeMetasoImageQuery("test-123", tc.status, []byte(tc.body))
+		got := metasoImageFailed("test-123", metasoImageFailure(tc.status, []byte(tc.body)))
 		require.Equal(t, "failed", got.Status)
 		require.Equal(t, tc.code, got.Error.Code)
 		body := string(marshalMetasoImageTask(got))
@@ -202,6 +260,24 @@ func TestMetasoImageFailureAndSignedURL(t *testing.T) {
 		require.NotContains(t, body, "秘塔")
 		require.True(t, OpenAIImageTaskFailed([]byte(body)))
 	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{503, `{"task":{"id":"123","status":"failed"}}`},
+		{429, `{"error":{"code":"image_concurrency_limit"}}`},
+		{200, `{"base_resp":{"status_code":1026}}`},
+		{200, `{"task":{"id":"456","status":"failed"}}`},
+		{200, `{"task":{"status":"failed"}}`},
+		{200, `{"task":{"id":"123","status":"succeeded","content":{"url":"https://example.test/file"}}}`},
+	} {
+		got, terminal := normalizeMetasoImageQuery("123", tc.status, []byte(tc.body))
+		require.False(t, terminal)
+		require.Equal(t, "running", got.Status)
+	}
+	failed, terminal := normalizeMetasoImageQuery("123", 200, []byte(`{"task":{"id":"123","status":"failed","error_message":"内容安全审核"}}`))
+	require.True(t, terminal)
+	require.Equal(t, "content_rejected", failed.Error.Code)
 	for _, raw := range []string{
 		"https://metaso.cn/file?expires=1&signature=x",
 		"https://files.metaso.cn/file?expires=1&signature=x",

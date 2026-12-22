@@ -42,6 +42,12 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 		}
 	}()
 
+	if cmd.MetasoImageCharge != nil {
+		var userID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, cmd.UserID).Scan(&userID); err != nil {
+			return nil, err
+		}
+	}
 	applied, err := r.claimUsageBillingKey(ctx, tx, cmd)
 	if err != nil {
 		return nil, err
@@ -192,7 +198,7 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		var newBalance float64
 		var sufficient bool
 		var err error
-		if cmd.CompShareH3 != nil {
+		if cmd.CompShareH3 != nil || cmd.MetasoImageCharge != nil {
 			err = tx.QueryRowContext(ctx, `UPDATE users SET balance=balance-$1,updated_at=NOW() WHERE id=$2 AND deleted_at IS NULL AND balance >= $1 RETURNING balance`, cmd.BalanceCost, cmd.UserID).Scan(&newBalance)
 			if errors.Is(err, sql.ErrNoRows) {
 				return service.ErrInsufficientBalance

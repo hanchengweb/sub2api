@@ -84,7 +84,7 @@ func TestH3LegacyNameStillOrdersByPriorityAndFailsOver(t *testing.T) {
 	defer f.cleanup()
 	f.upstream.create = func(host string, _ int) (int, string, error) {
 		if host == "metaso.cn" {
-			return 402, `{"type":"error","error":{"type":"x","message":"fixture"}}`, nil
+			return 401, `{"type":"error","error":{"type":"x","message":"fixture"}}`, nil
 		}
 		return 200, `{"task_id":"task-compshare"}`, nil
 	}

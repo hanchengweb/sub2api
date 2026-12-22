@@ -255,12 +255,12 @@ func TestH3AutoPolicyKeepsLegacyPriorityBehaviourForAllNames(t *testing.T) {
 		}
 	}
 
-	// 明确没建单才换另一家：和改动前一样。
+	// 凭据类拒绝时，自动线路可继续尝试另一账号。
 	f, _ := newH3PolicyFixture(t, 1, 2, "auto")
 	defer f.cleanup()
 	f.upstream.create = func(host string, _ int) (int, string, error) {
 		if host == "metaso.cn" {
-			return 402, `{"type":"error","error":{"type":"x","message":"fixture"}}`, nil
+			return 401, `{"type":"error","error":{"type":"x","message":"fixture"}}`, nil
 		}
 		return 200, `{"task_id":"task-compshare"}`, nil
 	}

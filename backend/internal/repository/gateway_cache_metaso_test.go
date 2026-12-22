@@ -73,3 +73,25 @@ func TestMetasoImageOrphanCounterIncrementsOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, keys)
 }
+
+func TestMetasoMediaPrunesOnlyAtomicallyMissingReceipt(t *testing.T) {
+	ctx := context.Background()
+	r := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = r.Close() })
+	store := &gatewayCache{rdb: r}
+	now := time.Now()
+	task := &service.MetasoMediaTask{Key: "receipt", SubmissionKey: "request", TaskID: "image-1", CreatedAt: now, BillingPending: true}
+	require.NoError(t, r.ZAdd(ctx, metasoMediaDueKey, redis.Z{Score: float64(now.UnixMilli()), Member: "missing"}).Err())
+	tracked, err := store.TrackMetasoMediaTask(ctx, task, now, time.Hour)
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.NoError(t, store.PruneMissingMetasoMediaTask(ctx, "missing"))
+	require.NoError(t, store.PruneMissingMetasoMediaTask(ctx, "receipt"))
+	due, err := store.DueMetasoMediaTasks(ctx, now, 32)
+	require.NoError(t, err)
+	require.Equal(t, []string{"receipt"}, due)
+	recovered, err := store.GetMetasoImageSubmission(ctx, "request")
+	require.NoError(t, err)
+	require.Equal(t, "image-1", recovered.TaskID)
+	require.True(t, recovered.BillingPending)
+}

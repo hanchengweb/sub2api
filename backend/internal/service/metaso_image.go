@@ -170,10 +170,65 @@ func metasoImageClientID(c *gin.Context) string {
 }
 
 func MetasoImageSession(key *APIKey, c *gin.Context) string {
-	if id := metasoImageClientID(c); id != "" && key.User != nil {
+	return metasoImageSession(key, metasoImageClientID(c))
+}
+
+func metasoImageSession(key *APIKey, id string) string {
+	if id != "" && key.User != nil {
 		return OpenAIImageTaskSessionHash(id, key.UserID, key.ID) + ":submit"
 	}
 	return ""
+}
+
+func (s *OpenAIGatewayService) LockMetasoImageSubmission(ctx context.Context, session string) (func(), error) {
+	if session == "" {
+		return func() {}, nil
+	}
+	store := s.metasoMediaStore()
+	if store == nil {
+		return nil, errors.New("H3 image receipt store unavailable")
+	}
+	lockKey, token := "image-submit:"+session, uuid.NewString()
+	locked, err := store.LockMetasoMedia(ctx, lockKey, token, 90*time.Second)
+	if err != nil || !locked {
+		return nil, errors.New("H3 image submission is temporarily locked")
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_ = store.UnlockMetasoMedia(ctx, lockKey, token)
+	}, nil
+}
+
+func (s *OpenAIGatewayService) RecoverMetasoImageSubmission(c *gin.Context, ctx context.Context, key *APIKey, parsed *OpenAIImagesRequest, session, taskHint string) (*Account, *OpenAIForwardResult, error) {
+	if session == "" && taskHint == "" {
+		return nil, nil, nil
+	}
+	store := s.metasoMediaStore()
+	if store == nil {
+		return nil, nil, errors.New("H3 image receipt store unavailable")
+	}
+	task, err := store.GetMetasoImageSubmission(ctx, session)
+	if err == nil && task == nil && taskHint != "" {
+		task, err = store.GetMetasoMediaTask(ctx, OpenAIImageTaskSessionHash(taskHint, key.UserID, key.ID))
+		if err == nil && task == nil {
+			err = errors.New("H3 image receipt unavailable")
+		}
+	}
+	if err != nil || task == nil {
+		return nil, nil, err
+	}
+	if task.Video || task.UserID != key.UserID || task.APIKeyID != key.ID || task.GroupID != derefGroupID(key.GroupID) ||
+		(task.PayloadHash != "" && task.PayloadHash != HashUsageRequestPayload(parsed.metasoBody)) || (taskHint != "" && taskHint != task.TaskID) {
+		return nil, nil, metasoImageFailure(http.StatusConflict, nil)
+	}
+	account, err := s.accountRepo.GetByID(ctx, task.AccountID)
+	if err != nil || account == nil {
+		return nil, nil, errors.New("H3 image receipt account unavailable")
+	}
+	return account, &OpenAIForwardResult{RequestID: task.RequestID, ResponseID: task.TaskID, Model: MetasoImageModel,
+		UpstreamModel: MetasoImageModel, ImageCount: 1, ImageSize: task.ImageTier,
+		MetasoImageTask: true, ImageRecoveryRequestID: metasoImageClientID(c)}, nil
 }
 
 type metasoImageQuotaKey struct{}
@@ -256,8 +311,8 @@ func marshalMetasoImageTask(result MetasoImageTaskResponse) []byte {
 func normalizeMetasoImageQuery(taskID string, status int, body []byte) (MetasoImageTaskResponse, bool) {
 	data := gjson.ParseBytes(body)
 	if !gjson.ValidBytes(body) || metasoImageBusinessError(status, body) ||
-		(data.Get("task.id").Exists() && data.Get("task.id").String() != taskID) {
-		return metasoImageFailed(taskID, metasoImageFailure(status, body)), false
+		data.Get("task.id").String() != taskID {
+		return newMetasoImageTaskResponse(taskID, "running"), false
 	}
 	switch data.Get("task.status").String() {
 	case "queued", "running":
@@ -265,23 +320,34 @@ func normalizeMetasoImageQuery(taskID string, status int, body []byte) (MetasoIm
 	case "succeeded":
 		rawURL := data.Get("task.content.url").String()
 		if !validMetasoImageURL(rawURL) {
-			return metasoImageFailed(taskID, metasoImageFailure(0, nil)), true
+			return newMetasoImageTaskResponse(taskID, "running"), false
 		}
 		out := newMetasoImageTaskResponse(taskID, "completed")
 		out.Data = []metasoImageResult{{URL: rawURL, RevisedPrompt: data.Get("task.enhanced_prompt").String()}}
 		return out, true
-	case "failed":
+	case "failed", "cancelled", "blocked":
 		return metasoImageFailed(taskID, metasoImageFailure(status, body)), true
 	default:
-		return metasoImageFailed(taskID, metasoImageFailure(0, nil)), false
+		return newMetasoImageTaskResponse(taskID, "running"), false
 	}
 }
 
 func validMetasoImageURL(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.User == nil && u.Fragment == "" &&
-		(u.Port() == "" || u.Port() == "443") && metasoH3ContentHosts[strings.ToLower(u.Hostname())] &&
-		u.Query().Get("signature") != "" && u.Query().Get("expires") != ""
+	return err == nil && validMetasoSignedURL(u)
+}
+
+func validMetasoSignedURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil || u.Fragment != "" ||
+		(u.Port() != "" && u.Port() != "443") || !metasoH3ContentHosts[strings.ToLower(u.Hostname())] {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(query["signature"]) != 1 || len(query["expires"]) != 1 {
+		return false
+	}
+	expires, err := strconv.ParseUint(query.Get("expires"), 10, 63)
+	return err == nil && expires > 0 && strings.TrimSpace(query.Get("signature")) != ""
 }
 
 func (s *OpenAIGatewayService) metasoMediaRequest(ctx context.Context, a *Account, method, path, requestID string, body []byte) (int, []byte, error) {
@@ -379,6 +445,10 @@ func (s *OpenAIGatewayService) forwardMetasoImage(ctx context.Context, c *gin.Co
 	}
 	clientID := metasoImageClientID(c)
 	idempotencyID := metasoImageIdempotencyKey(key.User, key.ID, account.ID, clientID)
+	recoveryID := clientID
+	if recoveryID == "" {
+		recoveryID = idempotencyID
+	}
 	quotaRequestID, _ := ctx.Value(metasoImageQuotaKey{}).(string)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
@@ -405,11 +475,14 @@ func (s *OpenAIGatewayService) forwardMetasoImage(ctx context.Context, c *gin.Co
 		TaskID: taskID, AccountID: account.ID, UserID: key.UserID, APIKeyID: key.ID,
 		GroupID: derefGroupID(key.GroupID), Lease: lease, CreatedAt: time.Now(),
 		QuotaRequestID: quotaRequestID,
+		SubmissionKey:  metasoImageSession(key, recoveryID), RequestID: idempotencyID,
+		PayloadHash: HashUsageRequestPayload(translated), ImageTier: tier, BillingPending: true,
 	}
 	// Queue the receipt before replying so a disconnected client cannot strand the slot.
 	if err := s.trackMetasoMedia(ctx, &task); err != nil {
-		return nil, metasoImageFailure(0, nil)
+		return nil, &MetasoImageFailure{503, "image_receipt_unavailable", "图片任务回执暂时不可用，请使用原请求编号重试。"}
 	}
 	return &OpenAIForwardResult{RequestID: idempotencyID, ResponseID: taskID, Model: MetasoImageModel,
-		UpstreamModel: MetasoImageModel, ImageCount: 1, ImageSize: tier, Duration: time.Since(start), MetasoImageTask: true}, nil
+		UpstreamModel: MetasoImageModel, ImageCount: 1, ImageSize: tier, Duration: time.Since(start), MetasoImageTask: true,
+		ImageRecoveryRequestID: recoveryID}, nil
 }

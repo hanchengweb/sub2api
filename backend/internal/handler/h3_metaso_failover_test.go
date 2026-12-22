@@ -119,9 +119,11 @@ type h3ReceiptRepo struct {
 	refunds map[string]float64
 	tasks   map[string]string
 	// createdAt 覆盖回执的提交时间（缺省为零值），用来模拟「提交已过去多久」。
-	createdAt    map[string]time.Time
-	imageCharges map[string]*service.MediaTaskChargeCommand
-	imageRefunds int
+	createdAt     map[string]time.Time
+	imageCharges  map[string]*service.MediaTaskChargeCommand
+	imageRefunds  int
+	imageApplyErr error
+	imageQuota    *mediaQuotaStub
 }
 
 func newH3ReceiptRepo() *h3ReceiptRepo {
@@ -139,14 +141,23 @@ func (r *h3ReceiptRepo) Apply(_ context.Context, cmd *service.UsageBillingComman
 		}
 	}
 	if cmd.MetasoImageCharge != nil {
+		if r.imageApplyErr != nil {
+			return nil, r.imageApplyErr
+		}
 		r.imageCharges[cmd.MetasoImageCharge.TaskKey] = cmd.MetasoImageCharge
 	}
 	return &service.UsageBillingApplyResult{Applied: true}, nil
 }
 
-func (r *h3ReceiptRepo) RefundMetasoImageCharge(_ context.Context, key string) (bool, error) {
+func (r *h3ReceiptRepo) RefundMetasoImageCharge(ctx context.Context, task *service.MetasoMediaTask) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.imageQuota != nil && task.QuotaRequestID != "" {
+		if err := r.imageQuota.Settle(ctx, task.UserID, task.QuotaRequestID, task.TaskID, 0, "provider_failure"); err != nil {
+			return false, err
+		}
+	}
+	key := service.OpenAIImageTaskChargeHash(task.TaskID, task.UserID, task.APIKeyID)
 	if _, ok := r.imageCharges[key]; !ok {
 		return false, nil
 	}
@@ -440,15 +451,13 @@ func TestH3MetasoImageReferenceUsesFirstFrameRole(t *testing.T) {
 	require.Equal(t, "https://files.example.invalid/ref.jpg", gjson.GetBytes(body, "content.1.image_url.url").String())
 }
 
-// 402 与 429：明确没建单，整笔释放预留后换另一家，对用户无感；两家扣费口径一致。
+// 凭据类拒单仍可在 auto 下接力，两家扣费口径一致。
 func TestH3MetasoDefiniteRejectionFailsOverToCompShare(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		status       int
 		wantTempDown bool
 	}{
-		{"402 insufficient balance", 402, true},
-		{"429 concurrency full", 429, false},
 		{"401 unauthorized", 401, true},
 		{"403 forbidden", 403, true},
 	} {
@@ -499,13 +508,38 @@ func TestH3MetasoDefiniteRejectionFailsOverToCompShare(t *testing.T) {
 	}
 }
 
+func TestH3MetasoBillingAndRateRejectionsStopAuto(t *testing.T) {
+	for _, tc := range []struct{ status, response int }{
+		{http.StatusPaymentRequired, http.StatusServiceUnavailable},
+		{http.StatusTooManyRequests, http.StatusTooManyRequests},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			f := newH3Fixture(t, 1, 2)
+			defer f.cleanup()
+			f.upstream.create = func(string, int) (int, string, error) {
+				return tc.status, `{"type":"error","error":{"message":"metaso raw detail"}}`, nil
+			}
+			rec := f.post("job-refused", h3TextBody)
+			require.Equal(t, tc.response, rec.Code, rec.Body.String())
+			require.Equal(t, "failed", gjson.Get(rec.Body.String(), "status").String())
+			require.NotContains(t, rec.Body.String(), "metaso")
+			require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/video_generation"}, f.upstream.hostPaths())
+			receipts := f.receipts.receipts()
+			require.Len(t, receipts, 1)
+			f.requireRefundedInFull(t, receipts[0], "submission_rejected")
+			f.post("job-refused", h3TextBody)
+			require.Len(t, f.upstream.snapshot(), 1, "same original request remains final")
+		})
+	}
+}
+
 // 两家都明确拒绝：预留全部释放，用户拿到最后一家的拒绝。
 func TestH3AllUpstreamsRejectReleasesEveryReservation(t *testing.T) {
 	f := newH3Fixture(t, 1, 2)
 	defer f.cleanup()
 	f.upstream.create = func(host string, _ int) (int, string, error) {
 		if host == "metaso.cn" {
-			return 402, `{"type":"error","error":{"type":"insufficient_balance_error","message":"fixture"}}`, nil
+			return 401, `{"type":"error","error":{"type":"unauthorized","message":"fixture"}}`, nil
 		}
 		return 429, `{"error":"fixture"}`, nil
 	}
@@ -513,7 +547,7 @@ func TestH3AllUpstreamsRejectReleasesEveryReservation(t *testing.T) {
 	recorder := f.post("job-3", h3TextBody)
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code, recorder.Body.String())
-	require.Equal(t, "h3_request_rejected", gjson.Get(recorder.Body.String(), "error.code").String())
+	require.Equal(t, "h3_upstream_busy", gjson.Get(recorder.Body.String(), "error.code").String())
 	require.Equal(t, []string{"POST metaso.cn/api/minimax/v2/video_generation", "POST cp.compshare.cn/minimax/v2/video_generation"}, f.upstream.hostPaths())
 	receipts := f.receipts.receipts()
 	require.Len(t, receipts, 2)

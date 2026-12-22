@@ -484,6 +484,7 @@ func (s *OpenAIGatewayService) rejectH3Submission(ctx context.Context, c *gin.Co
 }
 
 func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Context, a *Account, endpoint GrokMediaEndpoint, id string, body []byte, contentType string) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	const unknownReceiptMessage = "视频任务状态暂未确认，请继续查询原任务编号。"
 	start := time.Now()
 	repo, ok := s.usageBillingRepo.(CompShareH3Repository)
 	if !ok {
@@ -509,7 +510,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 				c.JSON(200, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "failed", "billing_mode": snap.BillingMode()})
 				return &OpenAIForwardResult{}, nil
 			}
-			c.JSON(202, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "message": "Submission receipt is unknown; query this original request only"})
+			c.JSON(202, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "message": unknownReceiptMessage})
 			return &OpenAIForwardResult{}, nil
 		}
 		id = snap.TaskID
@@ -517,7 +518,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	defer func() {
 		var failover *H3SubmissionFailoverError
 		if forwardErr != nil && !errors.As(forwardErr, &failover) && c.Writer.Size() < 0 {
-			c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Query this original request only; do not resubmit"}})
+			c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": unknownReceiptMessage}})
 		}
 	}()
 	token, _, err := s.getRequestCredential(ctx, c, a)
@@ -597,7 +598,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 			return nil, s.rejectH3Submission(ctx, c, a, snap, 0, h3SubmissionFailover)
 		}
 		s.recordH3UpstreamEvidence(c, a, snap, endpoint, 0, nil, []byte(err.Error()), "transport_error")
-		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
+		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": unknownReceiptMessage}})
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -647,7 +648,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 		if isStatusQuery {
 			return nil, s.answerH3QueryUnresolved(c, a, snap, requestedID, evidenceReason, fmt.Errorf("H3 query HTTP %d", resp.StatusCode))
 		}
-		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": "Continue querying the original request; do not resubmit"}})
+		c.JSON(502, gin.H{"id": snap.RequestID, "request_id": snap.RequestID, "status": "unknown", "error": gin.H{"code": "h3_submission_unknown", "message": unknownReceiptMessage}})
 		if a.IsMetasoH3Account() {
 			return nil, fmt.Errorf("Metaso HTTP %d", resp.StatusCode)
 		}
@@ -731,7 +732,7 @@ func (s *OpenAIGatewayService) forwardCompShareH3(ctx context.Context, c *gin.Co
 	task := map[string]any{"id": taskID, "status": status, "resolution": resolution, "usage": map[string]any{"output_seconds": seconds}}
 	data := map[string]any{"id": taskID, "request_id": taskID, "status": status, "task": task}
 	if status == "failed" || status == "blocked" || status == "cancelled" {
-		data["error"] = map[string]string{"code": "h3_task_failed", "message": "H3 task did not complete; reserved credits were released"}
+		data["error"] = map[string]string{"code": "h3_task_failed", "message": "视频生成未完成，本次预留额度已退回。"}
 	}
 	if status == "blocked" {
 		data["status"] = "failed"
